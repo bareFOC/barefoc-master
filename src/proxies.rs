@@ -181,7 +181,7 @@ impl<T> BldcFocNode<T> {
 }
 
 impl<T: Transport> BldcFocNode<T> {
-    /// Set the operating mode (`REG_OPERATING_MODE`, `0xE0`).
+    /// Set the operating mode (`REG_OPERATING_MODE`, `0x12D`).
     ///
     /// Upstream: `bareFOC/src/control_table.rs` (`OperatingMode`).
     pub fn set_operating_mode(
@@ -307,8 +307,7 @@ mod tests {
             // Topology set to Hybrid2x1Dof2Dof (3).
             I2cTx::write(NODE, std::vec![0x00, 0xE2, 0x03]),
             // present velocity at 0x148 -> 3.5f32 LE.
-            I2cTx::write(NODE, std::vec![0x01, 0x48]),
-            I2cTx::read(NODE, std::vec![0x00, 0x00, 0x60, 0x40]),
+            I2cTx::write_read(NODE, std::vec![0x01, 0x48], std::vec![0x00, 0x00, 0x60, 0x40]),
             // save config trigger 0x55 at 0x124.
             I2cTx::write(NODE, std::vec![0x01, 0x24, 0x55]),
         ];
@@ -327,8 +326,8 @@ mod tests {
     fn bldc_foc_setters_and_mode() {
         let v = 7.25f32.to_le_bytes();
         let expectations = [
-            // OperatingMode::Position (2) at 0xE0.
-            I2cTx::write(NODE, std::vec![0x00, 0xE0, 0x02]),
+            // OperatingMode::Position (2) at 0x12D.
+            I2cTx::write(NODE, std::vec![0x01, 0x2D, 0x02]),
             // Voltage at 0x13C.
             I2cTx::write(NODE, std::vec![0x01, 0x3C, v[0], v[1], v[2], v[3]]),
             // Velocity at 0x134 -> 1.0.

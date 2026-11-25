@@ -751,12 +751,9 @@ mod tests {
             I2cTx::write(NODE, std::vec![stall_off[0], stall_off[1], stall_bytes[0], stall_bytes[1], stall_bytes[2], stall_bytes[3]]),
             I2cTx::write(NODE, std::vec![mode_off[0], mode_off[1], 0x02]),
             I2cTx::write(NODE, std::vec![calib_off[0], calib_off[1], 0x01]),
-            I2cTx::write(NODE, std::vec![err_off[0], err_off[1]]),
-            I2cTx::read(NODE, std::vec![0x04, 0x08]),
-            I2cTx::write(NODE, std::vec![busv_off[0], busv_off[1]]),
-            I2cTx::read(NODE, busv_bytes.to_vec()),
-            I2cTx::write(NODE, std::vec![temp_off[0], temp_off[1]]),
-            I2cTx::read(NODE, temp_bytes.to_vec()),
+            I2cTx::write_read(NODE, std::vec![err_off[0], err_off[1]], std::vec![0x04, 0x08]),
+            I2cTx::write_read(NODE, std::vec![busv_off[0], busv_off[1]], busv_bytes.to_vec()),
+            I2cTx::write_read(NODE, std::vec![temp_off[0], temp_off[1]], temp_bytes.to_vec()),
             I2cTx::write(NODE, std::vec![save_off[0], save_off[1], CMD_SAVE_CONFIG]),
         ];
 

@@ -10,7 +10,8 @@
 
 use crate::client::ClientError;
 use crate::registers::{
-    BROADCAST_ID, DXL2_HEADER, INST_SYNC_WRITE, INST_WRITE, REG_GOAL_POSITION, REG_TORQUE_ENABLE,
+    BROADCAST_ID, DXL2_HEADER, INST_ACTION, INST_SYNC_WRITE, INST_WRITE, REG_GOAL_CURRENT,
+    REG_GOAL_POSITION, REG_GOAL_VELOCITY, REG_TORQUE_ENABLE,
 };
 use crate::scanner::MAX_NODES;
 use crate::transport::{Transport, TransportError};
@@ -18,8 +19,8 @@ use heapless::Vec as HVec;
 
 /// Maximum bytes in one compile-time-bounded dispatch packet.
 ///
-/// Header (8) + address/length (4) + CRC (2) + 16 nodes x 5 bytes = 94.
-pub const MAX_PACKET_LEN: usize = 128;
+/// Header (8) + address/length (4) + CRC (2) + 32 nodes x 5 bytes = 174 (fits in 256).
+pub const MAX_PACKET_LEN: usize = 256;
 /// Initial value of the Dynamixel v2 CRC-16 accumulator.
 ///
 /// Upstream: `barefoc-comms/barefoc-multibus/src/servo_protocol.rs` (`calc_dxl2_crc`).
@@ -36,6 +37,8 @@ pub enum SyncError {
     TooManyNodes,
     /// The caller's output buffer cannot hold the complete frame.
     BufferTooSmall,
+    /// A target payload length did not match `data_len` (or `data_len == 0`).
+    LengthMismatch,
 }
 
 impl<E> From<SyncError> for TransportError<E> {
@@ -44,6 +47,7 @@ impl<E> From<SyncError> for TransportError<E> {
             SyncError::Empty => Self::Protocol("sync group is empty"),
             SyncError::TooManyNodes => Self::Protocol("too many nodes in sync group"),
             SyncError::BufferTooSmall => Self::BufferTooSmall,
+            SyncError::LengthMismatch => Self::Protocol("sync write target length mismatch"),
         }
     }
 }
@@ -54,6 +58,7 @@ impl core::fmt::Display for SyncError {
             Self::Empty => f.write_str("sync group is empty"),
             Self::TooManyNodes => f.write_str("too many nodes in sync group"),
             Self::BufferTooSmall => f.write_str("sync frame buffer too small"),
+            Self::LengthMismatch => f.write_str("sync write target length mismatch"),
         }
     }
 }
@@ -117,8 +122,78 @@ pub fn build_sync_write_frame(
     Ok(offset + 2)
 }
 
+/// Pack a generic `INST_SYNC_WRITE` frame with arbitrary `data_len` bytes per node.
+///
+/// Validates that `1..=MAX_NODES` targets are supplied, `data_len > 0`, every
+/// target slice has length `data_len`, and `out` is large enough.
+///
+/// Upstream: `barefoc-comms/barefoc-multibus/src/servo_protocol.rs` (`INST_SYNC_WRITE`).
+pub fn build_sync_write_block_frame(
+    address: u16,
+    data_len: u16,
+    targets: &[(u8, &[u8])],
+    out: &mut [u8],
+) -> Result<usize, SyncError> {
+    if targets.is_empty() {
+        return Err(SyncError::Empty);
+    }
+    if targets.len() > MAX_NODES {
+        return Err(SyncError::TooManyNodes);
+    }
+    if data_len == 0 {
+        return Err(SyncError::LengthMismatch);
+    }
+    let dl = data_len as usize;
+    for &(_, bytes) in targets {
+        if bytes.len() != dl {
+            return Err(SyncError::LengthMismatch);
+        }
+    }
+    let per_node = 1 + dl;
+    let needed = 14 + per_node * targets.len();
+    if out.len() < needed {
+        return Err(SyncError::BufferTooSmall);
+    }
+
+    out[..4].copy_from_slice(&DXL2_HEADER);
+    out[4] = BROADCAST_ID;
+    let packet_len = 7 + per_node * targets.len();
+    out[5..7].copy_from_slice(&(packet_len as u16).to_le_bytes());
+    out[7] = INST_SYNC_WRITE;
+    out[8..10].copy_from_slice(&address.to_le_bytes());
+    out[10..12].copy_from_slice(&data_len.to_le_bytes());
+
+    let mut offset = 12;
+    for &(node, bytes) in targets {
+        out[offset] = node;
+        out[offset + 1..offset + 1 + dl].copy_from_slice(bytes);
+        offset += per_node;
+    }
+    let crc = calc_dxl2_crc(&out[..offset]);
+    out[offset..offset + 2].copy_from_slice(&crc.to_le_bytes());
+    Ok(offset + 2)
+}
+
+/// Pack a 10-byte Dynamixel v2 `INST_ACTION` (`0x05`) frame for `node`
+/// (or [`BROADCAST_ID`] for all nodes).
+///
+/// Upstream: `barefoc-comms/barefoc-multibus/src/servo_protocol.rs` (`INST_ACTION`).
+pub fn build_action_frame(node: u8, out: &mut [u8]) -> Result<usize, SyncError> {
+    const NEEDED: usize = 10;
+    if out.len() < NEEDED {
+        return Err(SyncError::BufferTooSmall);
+    }
+    out[..4].copy_from_slice(&DXL2_HEADER);
+    out[4] = node;
+    out[5..7].copy_from_slice(&3u16.to_le_bytes());
+    out[7] = INST_ACTION;
+    let crc = calc_dxl2_crc(&out[..8]);
+    out[8..10].copy_from_slice(&crc.to_le_bytes());
+    Ok(NEEDED)
+}
+
 /// Pack a broadcast `INST_WRITE` frame that disarms every node by writing
-/// `0` to `REG_TORQUE_ENABLE` (`0x120`).
+/// `0` to `REG_TORQUE_ENABLE` (`0x12C`).
 ///
 /// Upstream: `bareFOC/src/control_table.rs` (`REG_TORQUE_ENABLE`),
 /// `barefoc-comms/barefoc-multibus/src/servo_protocol.rs` (`INST_WRITE`).
@@ -170,6 +245,20 @@ impl<T> SyncGroup<T> {
 }
 
 impl<T: Transport> SyncGroup<T> {
+    fn dispatch_with<F>(&mut self, build: F) -> Result<(), ClientError<T::Error>>
+    where
+        F: FnOnce(&mut [u8]) -> Result<usize, SyncError>,
+    {
+        let mut frame: HVec<u8, MAX_PACKET_LEN> = HVec::new();
+        frame
+            .resize(MAX_PACKET_LEN, 0)
+            .map_err(|_| TransportError::BufferTooSmall)?;
+        let len = build(&mut frame).map_err(TransportError::from)?;
+        frame.truncate(len);
+        self.transport.send_packet(&frame)?;
+        Ok(())
+    }
+
     /// Atomically update `REG_GOAL_POSITION` for every `(node_id, target_rad)`.
     ///
     /// Upstream: `bareFOC/src/control_table.rs` (`REG_GOAL_POSITION`).
@@ -177,30 +266,62 @@ impl<T: Transport> SyncGroup<T> {
         &mut self,
         targets: &[(u8, f32)],
     ) -> Result<(), ClientError<T::Error>> {
-        let mut frame: HVec<u8, MAX_PACKET_LEN> = HVec::new();
-        frame
-            .resize(MAX_PACKET_LEN, 0)
-            .map_err(|_| TransportError::BufferTooSmall)?;
-        let len = build_sync_write_frame(REG_GOAL_POSITION, targets, &mut frame)
-            .map_err(TransportError::from)?;
-        frame.truncate(len);
-        self.transport.send_packet(&frame)?;
-        Ok(())
+        self.dispatch_with(|buf| build_sync_write_frame(REG_GOAL_POSITION, targets, buf))
+    }
+
+    /// Atomically update `REG_GOAL_VELOCITY` for every `(node_id, target_rad_s)`.
+    ///
+    /// Upstream: `bareFOC/src/control_table.rs` (`REG_GOAL_VELOCITY`).
+    pub fn sync_write_velocity(
+        &mut self,
+        targets: &[(u8, f32)],
+    ) -> Result<(), ClientError<T::Error>> {
+        self.dispatch_with(|buf| build_sync_write_frame(REG_GOAL_VELOCITY, targets, buf))
+    }
+
+    /// Atomically update `REG_GOAL_CURRENT` for every `(node_id, target_amps)`.
+    ///
+    /// Upstream: `bareFOC/src/control_table.rs` (`REG_GOAL_CURRENT`).
+    pub fn sync_write_current(
+        &mut self,
+        targets: &[(u8, f32)],
+    ) -> Result<(), ClientError<T::Error>> {
+        self.dispatch_with(|buf| build_sync_write_frame(REG_GOAL_CURRENT, targets, buf))
+    }
+
+    /// Atomically write an arbitrary uniform block of `data_len` bytes per node
+    /// starting at `address`.
+    ///
+    /// Upstream: `barefoc-comms/barefoc-multibus/src/servo_protocol.rs` (`INST_SYNC_WRITE`).
+    pub fn sync_write_block(
+        &mut self,
+        address: u16,
+        data_len: u16,
+        targets: &[(u8, &[u8])],
+    ) -> Result<(), ClientError<T::Error>> {
+        self.dispatch_with(|buf| build_sync_write_block_frame(address, data_len, targets, buf))
+    }
+
+    /// Trigger previously queued `INST_REG_WRITE` commands on `node` via
+    /// `INST_ACTION` (`0x05`).
+    ///
+    /// Upstream: `barefoc-comms/barefoc-multibus/src/servo_protocol.rs` (`INST_ACTION`).
+    pub fn action(&mut self, node: u8) -> Result<(), ClientError<T::Error>> {
+        self.dispatch_with(|buf| build_action_frame(node, buf))
+    }
+
+    /// Broadcast `INST_ACTION` (`0x05`) to all nodes simultaneously.
+    ///
+    /// Upstream: `barefoc-comms/barefoc-multibus/src/servo_protocol.rs` (`INST_ACTION`).
+    pub fn action_all(&mut self) -> Result<(), ClientError<T::Error>> {
+        self.action(BROADCAST_ID)
     }
 
     /// Broadcast an emergency disarm: `REG_TORQUE_ENABLE = 0` on all nodes.
     ///
     /// Upstream: `bareFOC/src/control_table.rs` (`REG_TORQUE_ENABLE`).
     pub fn emergency_stop(&mut self) -> Result<(), ClientError<T::Error>> {
-        let mut frame: HVec<u8, MAX_PACKET_LEN> = HVec::new();
-        frame
-            .resize(MAX_PACKET_LEN, 0)
-            .map_err(|_| TransportError::BufferTooSmall)?;
-        let len =
-            build_emergency_stop_frame(&mut frame).map_err(TransportError::from)?;
-        frame.truncate(len);
-        self.transport.send_packet(&frame)?;
-        Ok(())
+        self.dispatch_with(build_emergency_stop_frame)
     }
 }
 
@@ -249,7 +370,7 @@ mod tests {
         assert_eq!(buf[4], BROADCAST_ID);
         assert_eq!(&buf[5..7], &6u16.to_le_bytes());
         assert_eq!(buf[7], INST_WRITE);
-        assert_eq!(&buf[8..10], &0x0120u16.to_le_bytes());
+        assert_eq!(&buf[8..10], &0x012Cu16.to_le_bytes());
         assert_eq!(buf[10], 0);
         assert_eq!(&buf[11..13], &calc_dxl2_crc(&buf[..11]).to_le_bytes());
     }
@@ -312,5 +433,47 @@ mod tests {
         group.emergency_stop().unwrap();
         let len = build_emergency_stop_frame(&mut expected).unwrap();
         assert_eq!(&group.transport().sent[..], &expected[..len]);
+
+        group.sync_write_velocity(&[(1, 4.0)]).unwrap();
+        let len = build_sync_write_frame(REG_GOAL_VELOCITY, &[(1, 4.0)], &mut expected).unwrap();
+        assert_eq!(&group.transport().sent[..], &expected[..len]);
+
+        group.sync_write_current(&[(2, -1.5)]).unwrap();
+        let len = build_sync_write_frame(REG_GOAL_CURRENT, &[(2, -1.5)], &mut expected).unwrap();
+        assert_eq!(&group.transport().sent[..], &expected[..len]);
+
+        let blk_a = [0x11u8, 0x22, 0x33];
+        let blk_b = [0x44u8, 0x55, 0x66];
+        group
+            .sync_write_block(0x0130, 3, &[(1, &blk_a), (2, &blk_b)])
+            .unwrap();
+        let len = build_sync_write_block_frame(0x0130, 3, &[(1, &blk_a), (2, &blk_b)], &mut expected)
+            .unwrap();
+        assert_eq!(&group.transport().sent[..], &expected[..len]);
+
+        group.action(5).unwrap();
+        let len = build_action_frame(5, &mut expected).unwrap();
+        assert_eq!(len, 10);
+        assert_eq!(&group.transport().sent[..], &expected[..len]);
+
+        group.action_all().unwrap();
+        let len = build_action_frame(BROADCAST_ID, &mut expected).unwrap();
+        assert_eq!(&group.transport().sent[..], &expected[..len]);
+    }
+
+    #[test]
+    fn sync_write_block_validates_lengths_and_supports_32_nodes() {
+        let mut buf = [0u8; MAX_PACKET_LEN];
+        assert_eq!(
+            build_sync_write_block_frame(0x130, 0, &[(1, &[])], &mut buf),
+            Err(SyncError::LengthMismatch)
+        );
+        assert_eq!(
+            build_sync_write_block_frame(0x130, 4, &[(1, &[0, 1])], &mut buf),
+            Err(SyncError::LengthMismatch)
+        );
+        let thirty_two = [(1u8, 0.25f32); MAX_NODES];
+        let len = build_sync_write_frame(REG_GOAL_POSITION, &thirty_two, &mut buf).unwrap();
+        assert_eq!(len, 14 + 5 * 32);
     }
 }

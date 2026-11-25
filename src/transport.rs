@@ -28,14 +28,14 @@ use core::fmt;
 use embedded_hal::i2c::I2c;
 use embedded_io::{ErrorType as IoErrorType, Read as IoRead, Write as IoWrite};
 
-/// Default I2C staging frame size: a 2-byte big-endian pointer plus a 16-byte
-/// payload (enough for a 12-byte silicon UID write).
+/// Default I2C staging frame size: a 2-byte big-endian pointer plus up to
+/// 30 bytes of payload (enough for a 16-byte [`crate::CommandBlock`] write).
 ///
-/// Upstream: `bareFOC/src/control_table.rs` (`REG_HARDWARE_UID`, 12 bytes).
-pub const MAX_I2C_WRITE_FRAME: usize = 18;
+/// Upstream: `bareFOC/src/control_table.rs` (`REG_COMMAND_BLOCK`, 16 bytes).
+pub const MAX_I2C_WRITE_FRAME: usize = 32;
 /// Maximum framed payload carried by [`StreamTransport`]. Sized to hold a
 /// fully packed `INST_SYNC_WRITE` frame for [`crate::MAX_NODES`] nodes.
-pub const MAX_STREAM_PAYLOAD: usize = 128;
+pub const MAX_STREAM_PAYLOAD: usize = 256;
 
 const STREAM_SYNC: u8 = 0xA5;
 const STREAM_HEADER_LEN: usize = 5; // sync + node + reg_hi + reg_lo + len
@@ -171,7 +171,7 @@ impl<I: I2c, const MAX_FRAME: usize> Transport for I2cTransport<I, MAX_FRAME> {
     type Error = I::Error;
 
     fn write(&mut self, node: u8, reg: u16, bytes: &[u8]) -> Result<(), TransportError<Self::Error>> {
-        if node > 0xFE {
+        if node > 0x7F {
             return Err(TransportError::InvalidAddress(node as u16));
         }
         if 2 + bytes.len() > MAX_FRAME {
@@ -187,18 +187,20 @@ impl<I: I2c, const MAX_FRAME: usize> Transport for I2cTransport<I, MAX_FRAME> {
     }
 
     fn read(&mut self, node: u8, reg: u16, out: &mut [u8]) -> Result<(), TransportError<Self::Error>> {
-        if node > 0xFE {
+        if node > 0x7F {
             return Err(TransportError::InvalidAddress(node as u16));
         }
         let pointer = [(reg >> 8) as u8, reg as u8];
-        self.bus.write(node, &pointer).map_err(TransportError::Bus)?;
-        self.bus.read(node, out).map_err(TransportError::Bus)
+        self.bus
+            .write_read(node, &pointer, out)
+            .map_err(TransportError::Bus)
     }
 
     fn send_packet(&mut self, packet: &[u8]) -> Result<(), TransportError<Self::Error>> {
-        self.bus
-            .write(crate::BROADCAST_ID, packet)
-            .map_err(TransportError::Bus)
+        let _ = packet;
+        Err(TransportError::Protocol(
+            "raw broadcast packets not supported on 7-bit I2C",
+        ))
     }
 }
 
@@ -396,16 +398,42 @@ mod tests {
 
     #[test]
     fn i2c_read_latches_pointer_then_bursts_le_bytes() {
-        let expectations = [
-            I2cTx::write(NODE, std::vec![0x01, 0x44]),
-            I2cTx::read(NODE, std::vec![0x00, 0x00, 0x20, 0x40]),
-        ];
+        let expectations = [I2cTx::write_read(
+            NODE,
+            std::vec![0x01, 0x44],
+            std::vec![0x00, 0x00, 0x20, 0x40],
+        )];
         let mut bus = I2cMock::new(&expectations);
         {
             let mut transport = I2cTransport::<_, 18>::new(&mut bus);
             let mut out = [0u8; 4];
             transport.read(NODE, 0x144, &mut out).unwrap();
             assert_eq!(f32::from_le_bytes(out), 2.5);
+        }
+        bus.done();
+    }
+
+    #[test]
+    fn i2c_rejects_non_7bit_addresses_and_raw_broadcast_packets() {
+        let expectations: [I2cTx; 0] = [];
+        let mut bus = I2cMock::new(&expectations);
+        {
+            let mut transport = I2cTransport::<_, 32>::new(&mut bus);
+            let mut out = [0u8; 4];
+            assert_eq!(
+                transport.write(0x80, 0x130, &[1, 2, 3, 4]),
+                Err(TransportError::InvalidAddress(0x80))
+            );
+            assert_eq!(
+                transport.read(0xFE, 0x144, &mut out),
+                Err(TransportError::InvalidAddress(0xFE))
+            );
+            assert_eq!(
+                transport.send_packet(&[0xFF, 0xFF, 0xFD, 0x00]),
+                Err(TransportError::Protocol(
+                    "raw broadcast packets not supported on 7-bit I2C"
+                ))
+            );
         }
         bus.done();
     }

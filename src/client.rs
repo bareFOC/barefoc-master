@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use crate::registers::CONTROL_TABLE_SIZE;
+use crate::registers::{CommandBlock, CONTROL_TABLE_SIZE, REG_COMMAND_BLOCK};
 use crate::transport::{Transport, TransportError};
 
 /// A bulk register access would leave the 512-byte control table.
@@ -204,6 +204,14 @@ impl<T: Transport> ControlTableClient<T> {
         self.transport.write(self.node, reg, bytes)?;
         Ok(())
     }
+
+    /// Burst-write a 16-byte [`CommandBlock`] starting at [`REG_COMMAND_BLOCK`] (`0x12C`).
+    ///
+    /// Upstream: `bareFOC/src/control_table.rs` (`REG_TORQUE_ENABLE`..`REG_GOAL_CURRENT`).
+    pub fn write_command_block(&mut self, cmd: &CommandBlock) -> Result<(), ClientError<T::Error>> {
+        let bytes = cmd.to_bytes();
+        self.write_bytes(REG_COMMAND_BLOCK, &bytes)
+    }
 }
 
 #[cfg(test)]
@@ -221,12 +229,9 @@ mod tests {
     #[test]
     fn typed_reads_decode_le_values() {
         let expectations = [
-            I2cTx::write(NODE, std::vec![0x00, 0x00]),
-            I2cTx::read(NODE, std::vec![0x03, 0x05]),
-            I2cTx::write(NODE, std::vec![0x00, 0x02]),
-            I2cTx::read(NODE, std::vec![0x01]),
-            I2cTx::write(NODE, std::vec![0x01, 0x44]),
-            I2cTx::read(NODE, std::vec![0x00, 0x00, 0x20, 0x40]),
+            I2cTx::write_read(NODE, std::vec![0x00, 0x00], std::vec![0x03, 0x05]),
+            I2cTx::write_read(NODE, std::vec![0x00, 0x02], std::vec![0x01]),
+            I2cTx::write_read(NODE, std::vec![0x01, 0x44], std::vec![0x00, 0x00, 0x20, 0x40]),
         ];
         let mut bus = I2cMock::new(&expectations);
         {
@@ -257,10 +262,11 @@ mod tests {
 
     #[test]
     fn bulk_access_valid_and_out_of_bounds() {
-        let expectations = [
-            I2cTx::write(NODE, std::vec![0x00, 0x04]),
-            I2cTx::read(NODE, std::vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
-        ];
+        let expectations = [I2cTx::write_read(
+            NODE,
+            std::vec![0x00, 0x04],
+            std::vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        )];
         let mut bus = I2cMock::new(&expectations);
         {
             let mut client = ControlTableClient::new(NODE, I2cTransport::<_, 18>::new(&mut bus));
@@ -298,10 +304,8 @@ mod tests {
         // REG_PRESENT_BUS_POWER = 0x184 -> big-endian pointer [0x01, 0x84].
         // REG_HARDWARE_CAPABILITIES = 0x1F8 -> pointer [0x01, 0xF8].
         let expectations = [
-            I2cTx::write(NODE, std::vec![0x01, 0x84]),
-            I2cTx::read(NODE, std::vec![0x00, 0x00, 0xF6, 0x42]), // 123.0f32
-            I2cTx::write(NODE, std::vec![0x01, 0xF8]),
-            I2cTx::read(NODE, std::vec![0x42, 0x00, 0x00, 0x00]), // capability bits 1 & 6
+            I2cTx::write_read(NODE, std::vec![0x01, 0x84], std::vec![0x00, 0x00, 0xF6, 0x42]), // 123.0f32
+            I2cTx::write_read(NODE, std::vec![0x01, 0xF8], std::vec![0x42, 0x00, 0x00, 0x00]), // capability bits 1 & 6
         ];
         let mut bus = I2cMock::new(&expectations);
         {
@@ -326,6 +330,26 @@ mod tests {
                 client.read_bytes(REG_HARDWARE_UID, 12, &mut small),
                 Err(ClientError::Transport(TransportError::BufferTooSmall))
             );
+        }
+        bus.done();
+    }
+
+    #[test]
+    fn write_command_block_bursts_16_bytes_at_0x12c() {
+        let cmd = CommandBlock {
+            torque_enable: true,
+            operating_mode: crate::registers::OperatingMode::Position,
+            goal_position: 1.0,
+            goal_velocity: 2.0,
+            goal_current: 0.5,
+        };
+        let mut expected_frame = std::vec![0x01, 0x2C];
+        expected_frame.extend_from_slice(&cmd.to_bytes());
+        let expectations = [I2cTx::write(NODE, expected_frame)];
+        let mut bus = I2cMock::new(&expectations);
+        {
+            let mut client = ControlTableClient::new(NODE, I2cTransport::<_, 32>::new(&mut bus));
+            client.write_command_block(&cmd).unwrap();
         }
         bus.done();
     }

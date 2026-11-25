@@ -50,10 +50,15 @@ pub const PT_HEADER_LEN: usize = 8;
 pub const PT_CRC_LEN: usize = 2;
 /// Fixed framing overhead (header + CRC).
 pub const PT_OVERHEAD: usize = PT_HEADER_LEN + PT_CRC_LEN;
-/// Largest complete passthrough frame (`8 + 128 + 2`).
-pub const MAX_FRAME_LEN: usize = PT_HEADER_LEN + MAX_STREAM_PAYLOAD + PT_CRC_LEN;
-/// Maximum payload carried by one passthrough frame.
-pub const PT_MAX_PAYLOAD: usize = MAX_STREAM_PAYLOAD;
+/// Maximum payload carried by one passthrough frame (capped at `u8::MAX`
+/// because the wire length field is one byte).
+pub const PT_MAX_PAYLOAD: usize = if MAX_STREAM_PAYLOAD > u8::MAX as usize {
+    u8::MAX as usize
+} else {
+    MAX_STREAM_PAYLOAD
+};
+/// Largest complete passthrough frame (`8 + PT_MAX_PAYLOAD + 2`).
+pub const MAX_FRAME_LEN: usize = PT_HEADER_LEN + PT_MAX_PAYLOAD + PT_CRC_LEN;
 /// Mask applied to a request opcode to obtain its response opcode.
 pub const RESPONSE_FLAG: u8 = 0x80;
 
@@ -913,10 +918,11 @@ mod tests {
         let mut buf = [0u8; MAX_FRAME_LEN + 2];
         let full = Frame::request(OP_WRITE, 0, 1, 0, &[0u8; PT_MAX_PAYLOAD]);
         let len = encode_frame(&full, &mut buf).unwrap();
-        buf[7] = PT_MAX_PAYLOAD as u8 + 1;
+        assert_eq!(decode_frame(&buf[..len]).unwrap().payload.len(), PT_MAX_PAYLOAD);
+        buf[7] = (PT_MAX_PAYLOAD - 1) as u8;
         assert_eq!(
             decode_frame(&buf[..len]),
-            Err(FrameError::PayloadTooLarge)
+            Err(FrameError::LengthMismatch)
         );
     }
 

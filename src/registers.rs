@@ -30,8 +30,8 @@ pub const REG_FIRMWARE_VERSION: u16 = 0x02;
 pub const REG_HARDWARE_UID: u16 = 0x04;
 /// Operating mode register (`u8`).
 ///
-/// Upstream: `bareFOC/src/control_table.rs` (`REG_OPERATING_MODE`, `0xE0`).
-pub const REG_OPERATING_MODE: u16 = 0xE0;
+/// Upstream: `bareFOC/src/control_table.rs` (`REG_OPERATING_MODE`, `0x12D`).
+pub const REG_OPERATING_MODE: u16 = 0x12D;
 /// Multi-motor kinematics topology preset register (`u8`).
 ///
 /// Upstream: `bareFOC/src/control_table.rs` (`REG_TOPOLOGY_PRESET`, `0xE2`).
@@ -74,8 +74,15 @@ pub const REG_MIN_BUS_VOLTAGE: u16 = 0x104;
 pub const REG_MAX_BUS_VOLTAGE: u16 = 0x108;
 /// Motor bridge drive enable register (`u8`; `0` = coast/disarmed).
 ///
-/// Upstream: `bareFOC/src/control_table.rs` (`REG_TORQUE_ENABLE`, `0x120`).
-pub const REG_TORQUE_ENABLE: u16 = 0x120;
+/// Upstream: `bareFOC/src/control_table.rs` (`REG_TORQUE_ENABLE`, `0x12C`).
+pub const REG_TORQUE_ENABLE: u16 = 0x12C;
+/// Start address of the contiguous 16-byte hot-path command block (`0x12C..0x13B`).
+///
+/// Upstream: `bareFOC/src/control_table.rs` (`REG_TORQUE_ENABLE`, `REG_OPERATING_MODE`,
+/// `REG_GOAL_POSITION`, `REG_GOAL_VELOCITY`, `REG_GOAL_CURRENT`).
+pub const REG_COMMAND_BLOCK: u16 = REG_TORQUE_ENABLE;
+/// Byte length of [`CommandBlock`].
+pub const COMMAND_BLOCK_LEN: usize = 16;
 /// Software reboot trigger register (`u8`; `0xF0` = Katapult bootloader).
 ///
 /// Upstream: `bareFOC/src/control_table.rs` (`REG_REBOOT_CMD`, `0x123`).
@@ -385,6 +392,44 @@ pub enum TopologyPreset {
     Custom = 0xFF,
 }
 
+/// Contiguous 16-byte hot-path command block starting at [`REG_COMMAND_BLOCK`] (`0x12C`).
+///
+/// Layout:
+/// - `[0]` (`0x12C`): `torque_enable` (`u8`, `0` or `1`)
+/// - `[1]` (`0x12D`): `operating_mode` (`u8`, [`OperatingMode`])
+/// - `[2..4]` (`0x12E..0x12F`): reserved (`0, 0`)
+/// - `[4..8]` (`0x130..0x133`): `goal_position` (`f32` LE, radians)
+/// - `[8..12]` (`0x134..0x137`): `goal_velocity` (`f32` LE, rad/s)
+/// - `[12..16]` (`0x138..0x13B`): `goal_current` (`f32` LE, amperes)
+///
+/// Upstream: `bareFOC/src/control_table.rs` (`REG_TORQUE_ENABLE`..`REG_GOAL_CURRENT`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CommandBlock {
+    /// Bridge enable (`false` = coast/disarmed, `true` = active).
+    pub torque_enable: bool,
+    /// Active closed- or open-loop control mode.
+    pub operating_mode: OperatingMode,
+    /// Target position in radians.
+    pub goal_position: f32,
+    /// Target velocity in rad/s.
+    pub goal_velocity: f32,
+    /// Target current / torque in amperes.
+    pub goal_current: f32,
+}
+
+impl CommandBlock {
+    /// Serialize the command block into 16 little-endian wire bytes.
+    pub fn to_bytes(&self) -> [u8; COMMAND_BLOCK_LEN] {
+        let mut buf = [0u8; COMMAND_BLOCK_LEN];
+        buf[0] = self.torque_enable as u8;
+        buf[1] = self.operating_mode as u8;
+        buf[4..8].copy_from_slice(&self.goal_position.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.goal_velocity.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.goal_current.to_le_bytes());
+        buf
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,9 +439,11 @@ mod tests {
         assert_eq!(REG_MODEL_NUMBER, 0x00);
         assert_eq!(REG_FIRMWARE_VERSION, 0x02);
         assert_eq!(REG_HARDWARE_UID, 0x04);
-        assert_eq!(REG_OPERATING_MODE, 0xE0);
+        assert_eq!(REG_OPERATING_MODE, 0x12D);
         assert_eq!(REG_TOPOLOGY_PRESET, 0xE2);
-        assert_eq!(REG_TORQUE_ENABLE, 0x120);
+        assert_eq!(REG_TORQUE_ENABLE, 0x12C);
+        assert_eq!(REG_COMMAND_BLOCK, 0x12C);
+        assert_eq!(COMMAND_BLOCK_LEN, 16);
         assert_eq!(REG_SAVE_CONFIG_CMD, 0x124);
         assert_eq!(REG_GOAL_POSITION, 0x130);
         assert_eq!(REG_GOAL_VELOCITY, 0x134);
@@ -407,6 +454,24 @@ mod tests {
         assert_eq!(REG_PRESENT_VELOCITY, 0x148);
         assert_eq!(REG_PRESENT_CURRENT, 0x14C);
         assert_eq!(CONTROL_TABLE_SIZE, 512);
+    }
+
+    #[test]
+    fn command_block_packs_16_le_bytes_at_0x12c() {
+        let cmd = CommandBlock {
+            torque_enable: true,
+            operating_mode: OperatingMode::Velocity,
+            goal_position: 1.5,
+            goal_velocity: -3.25,
+            goal_current: 0.75,
+        };
+        let bytes = cmd.to_bytes();
+        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[1], OperatingMode::Velocity as u8);
+        assert_eq!(&bytes[2..4], &[0, 0]);
+        assert_eq!(&bytes[4..8], &1.5f32.to_le_bytes());
+        assert_eq!(&bytes[8..12], &(-3.25f32).to_le_bytes());
+        assert_eq!(&bytes[12..16], &0.75f32.to_le_bytes());
     }
 
     #[test]

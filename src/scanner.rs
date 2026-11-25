@@ -17,7 +17,7 @@ use crate::transport::{Transport, TransportError};
 use heapless::Vec as HVec;
 
 /// Maximum number of nodes retained in a single scan inventory.
-pub const MAX_NODES: usize = 16;
+pub const MAX_NODES: usize = 32;
 /// First candidate 7-bit I2C address.
 pub const I2C_SCAN_START: u8 = 0x08;
 /// Last candidate 7-bit I2C address.
@@ -138,19 +138,15 @@ mod tests {
         let uid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC];
         let expectations = [
             // 0x40: responding node.
-            I2cTx::write(0x40, std::vec![0x00, 0x00]),
-            I2cTx::read(0x40, std::vec![0x03, 0x05]),
-            I2cTx::write(0x40, std::vec![0x00, 0x02]),
-            I2cTx::read(0x40, std::vec![0x07]),
-            I2cTx::write(0x40, std::vec![0x00, 0x04]),
-            I2cTx::read(0x40, uid.to_vec()),
+            I2cTx::write_read(0x40, std::vec![0x00, 0x00], std::vec![0x03, 0x05]),
+            I2cTx::write_read(0x40, std::vec![0x00, 0x02], std::vec![0x07]),
+            I2cTx::write_read(0x40, std::vec![0x00, 0x04], uid.to_vec()),
             // 0x41: no acknowledge -> skipped.
-            I2cTx::write(0x41, std::vec![0x00, 0x00]).with_error(
+            I2cTx::write_read(0x41, std::vec![0x00, 0x00], std::vec![0x00, 0x00]).with_error(
                 ErrorKind::NoAcknowledge(embedded_hal::i2c::NoAcknowledgeSource::Address),
             ),
             // 0x42: floating bus model 0xFFFF -> skipped.
-            I2cTx::write(0x42, std::vec![0x00, 0x00]),
-            I2cTx::read(0x42, std::vec![0xFF, 0xFF]),
+            I2cTx::write_read(0x42, std::vec![0x00, 0x00], std::vec![0xFF, 0xFF]),
         ];
         let mut bus = I2cMock::new(&expectations);
         {
@@ -173,9 +169,9 @@ mod tests {
     #[test]
     fn scan_propagates_fingerprint_errors_on_confirmed_node() {
         let expectations = [
-            I2cTx::write(0x40, std::vec![0x00, 0x00]),
-            I2cTx::read(0x40, std::vec![0x03, 0x05]),
-            I2cTx::write(0x40, std::vec![0x00, 0x02]).with_error(ErrorKind::Other),
+            I2cTx::write_read(0x40, std::vec![0x00, 0x00], std::vec![0x03, 0x05]),
+            I2cTx::write_read(0x40, std::vec![0x00, 0x02], std::vec![0x00])
+                .with_error(ErrorKind::Other),
         ];
         let mut bus = I2cMock::new(&expectations);
         {
@@ -192,7 +188,7 @@ mod tests {
     fn standard_i2c_range_constants_and_capacity() {
         assert_eq!(I2C_SCAN_START, 0x08);
         assert_eq!(I2C_SCAN_END, 0x77);
-        assert_eq!(MAX_NODES, 16);
+        assert_eq!(MAX_NODES, 32);
 
         // A transport that acknowledges every address fills the bounded inventory.
         struct AlwaysThere;
