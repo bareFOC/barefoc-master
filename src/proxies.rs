@@ -309,7 +309,7 @@ mod tests {
             // present velocity at 0x148 -> 3.5f32 LE.
             I2cTx::write_read(NODE, std::vec![0x01, 0x48], std::vec![0x00, 0x00, 0x60, 0x40]),
             // save config trigger 0x55 at 0x124.
-            I2cTx::write(NODE, std::vec![0x01, 0x24, 0x55]),
+            I2cTx::write(NODE, std::vec![0x01, 0x23, 0x55]),
         ];
         let mut bus = I2cMock::new(&expectations);
         {

@@ -8,6 +8,7 @@ rust-version = "1.75"
 description = "no_std, zero-heap host-side master controller SDK for discovering, synchronizing, and commanding multi-axis BareFOC actuator nodes over multidrop buses."
 
 [dependencies]
+barefoc-registers = { path = "../barefoc-registers" }
 embedded-hal = "1.0"
 embedded-io = "0.6"
 heapless = "0.8"
