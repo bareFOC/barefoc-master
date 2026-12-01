@@ -4,7 +4,7 @@
 //! synchronizing, and commanding multi-axis BareFOC actuator nodes over
 //! multidrop buses.
 //!
-//! The crate mirrors the target firmware's canonical 384-byte control table
+//! The crate mirrors the target firmware's canonical 512-byte control table
 //! (see `bareFOC/src/control_table.rs`) and servo instruction set
 //! (see `barefoc-comms/barefoc-multibus/src/servo_protocol.rs`). It deliberately
 //! depends only on `embedded-hal` 1.0, `embedded-io`, and `heapless` so a host

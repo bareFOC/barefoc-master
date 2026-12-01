@@ -55,7 +55,7 @@ impl<T: Transport> FishyServoNode<T> {
     /// Joint 0 uses the canonical `REG_GOAL_POSITION` (`0x130`). Joints 1..3 use
     /// the four consecutive 4-byte extended target slots beginning at
     /// `REG_JOINT_TARGET_BASE` (`0x16C`), inside the spare RAM tail of the
-    /// 384-byte table. This avoids overwriting the velocity/current/voltage
+    /// 512-byte table. This avoids overwriting the velocity/current/voltage
     /// goal registers at `0x134`/`0x138`/`0x13C`.
     ///
     /// Upstream: `bareFOC/src/control_table.rs` (`REG_GOAL_POSITION`, RAM area).
