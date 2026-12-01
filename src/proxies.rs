@@ -6,15 +6,15 @@
 //! little-endian encoding.
 //!
 //! Upstream: `bareFOC/src/control_table.rs`, `bareFOC/src/kinematics/assembly.rs`
-//! (topology presets), `barefoc-comms/barefoc-multibus/src/servo_protocol.rs`.
+//! (1-DOF/2-DOF coupling), `barefoc-comms/barefoc-multibus/src/servo_protocol.rs`.
 
 use crate::client::{ClientError, ControlTableClient};
 use crate::registers::{
-    CMD_SAVE_CONFIG, MAX_JOINTS, OperatingMode, REG_GOAL_CURRENT, REG_GOAL_POSITION,
-    REG_GOAL_VELOCITY, REG_GOAL_VOLTAGE, REG_HARDWARE_ERROR_STATUS, REG_JOINT_TARGET_BASE,
-    REG_MAX_POSITION_LIMIT, REG_MIN_POSITION_LIMIT, REG_OPERATING_MODE, REG_PRESENT_BUS_VOLTAGE,
-    REG_PRESENT_CURRENT, REG_PRESENT_POSITION, REG_PRESENT_TEMPERATURE, REG_PRESENT_VELOCITY,
-    REG_SAVE_CONFIG_CMD, REG_TOPOLOGY_PRESET, TopologyPreset,
+    CMD_SAVE_CONFIG, MAX_JOINTS, OperatingMode, REG_COUPLING_MASK, REG_GOAL_CURRENT,
+    REG_GOAL_POSITION, REG_GOAL_VELOCITY, REG_GOAL_VOLTAGE, REG_HARDWARE_ERROR_STATUS,
+    REG_JOINT_TARGET_BASE, REG_MAX_POSITION_LIMIT, REG_MIN_POSITION_LIMIT, REG_OPERATING_MODE,
+    REG_PRESENT_BUS_VOLTAGE, REG_PRESENT_CURRENT, REG_PRESENT_POSITION, REG_PRESENT_TEMPERATURE,
+    REG_PRESENT_VELOCITY, REG_SAVE_CONFIG_CMD,
 };
 use crate::transport::{Transport, TransportError};
 
@@ -77,14 +77,25 @@ impl<T: Transport> FishyServoNode<T> {
         self.client.write_f32(reg, target_rad)
     }
 
-    /// Switch the on-device multi-motor kinematics topology.
+    /// Write the on-device 1-DOF/2-DOF coupling bitmask (`REG_COUPLING_MASK`, `0xE3`).
     ///
-    /// Upstream: `bareFOC/src/control_table.rs` (`REG_TOPOLOGY_PRESET`, `0xE2`).
-    pub fn set_topology_mode(
-        &mut self,
-        preset: TopologyPreset,
-    ) -> Result<(), ClientError<T::Error>> {
-        self.client.write_u8(REG_TOPOLOGY_PRESET, preset as u8)
+    /// Unsupported bits and the conflicting `0x04` combination are clamped before
+    /// transmission.
+    ///
+    /// Upstream: `barefoc-registers/src/lib.rs` (`REG_COUPLING_MASK`, `0xE3`).
+    pub fn set_coupling_mask(&mut self, mask: u8) -> Result<(), ClientError<T::Error>> {
+        let mut mask = mask & 0x07;
+        if mask & 0x04 != 0 && mask & 0x03 != 0 {
+            mask &= !0x04;
+        }
+        self.client.write_u8(REG_COUPLING_MASK, mask)
+    }
+
+    /// Read the on-device coupling bitmask (`REG_COUPLING_MASK`, `0xE3`).
+    ///
+    /// Upstream: `barefoc-registers/src/lib.rs` (`REG_COUPLING_MASK`, `0xE3`).
+    pub fn coupling_mask(&mut self) -> Result<u8, ClientError<T::Error>> {
+        self.client.read_u8(REG_COUPLING_MASK)
     }
 
     /// Read the measured joint/shaft position in radians.
@@ -302,10 +313,12 @@ mod tests {
     }
 
     #[test]
-    fn fishy_servo_topology_telemetry_and_save() {
+    fn fishy_servo_coupling_telemetry_and_save() {
         let expectations = [
-            // Topology set to Hybrid2x1Dof2Dof (3).
-            I2cTx::write(NODE, std::vec![0x00, 0xE2, 0x03]),
+            // Coupling mask set to 0x03 (two 2-DOF pairs) at 0xE3.
+            I2cTx::write(NODE, std::vec![0x00, 0xE3, 0x03]),
+            // Coupling mask read-back at 0xE3.
+            I2cTx::write_read(NODE, std::vec![0x00, 0xE3], std::vec![0x03]),
             // present velocity at 0x148 -> 3.5f32 LE.
             I2cTx::write_read(NODE, std::vec![0x01, 0x48], std::vec![0x00, 0x00, 0x60, 0x40]),
             // save config trigger 0x55 at 0x124.
@@ -314,8 +327,8 @@ mod tests {
         let mut bus = I2cMock::new(&expectations);
         {
             let mut node = FishyServoNode::new(NODE, I2cTransport::<_, 18>::new(&mut bus));
-            node.set_topology_mode(TopologyPreset::Hybrid2x1Dof2Dof)
-                .unwrap();
+            node.set_coupling_mask(0x03).unwrap();
+            assert_eq!(node.coupling_mask().unwrap(), 0x03);
             assert_eq!(node.present_velocity().unwrap(), 3.5);
             node.save_config().unwrap();
         }

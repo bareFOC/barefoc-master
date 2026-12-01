@@ -3,8 +3,8 @@
 
 pub use barefoc_registers::bus::*;
 pub use barefoc_registers::{
-    error_flags, CommandBlock, OperatingMode, SensorStatus, TopologyPreset, BROADCAST_ID,
-    CAP_BRAKE_CHOPPER, CAP_CURRENT_SENSE, CAP_DUAL_ENCODER, CAP_MAGNETIC_DIAGNOSTICS,
+    error_flags, CommandBlock, OperatingMode, SensorStatus, BROADCAST_ID, CAP_BRAKE_CHOPPER,
+    CAP_CURRENT_SENSE, CAP_DUAL_ENCODER, CAP_MAGNETIC_DIAGNOSTICS,
     CAP_POWER_TELEMETRY, CAP_RTOS_PROFILING, CAP_TEMPERATURE, CAP_WATCHDOG, CMD_SAVE_CONFIG,
     COMMAND_BLOCK_LEN, CONTROL_TABLE_SIZE, DXL2_HEADER, ERR_EXT_BUS_WATCHDOG,
     ERR_EXT_MAGNET_FAULT, ERR_EXT_PHASE_OPEN, ERR_EXT_SENSOR_LOSS, ERR_EXT_STALL_DETECTED,
@@ -21,7 +21,7 @@ mod tests {
         assert_eq!(REG_FIRMWARE_VERSION, 0x02);
         assert_eq!(REG_HARDWARE_UID, 0x04);
         assert_eq!(REG_OPERATING_MODE, 0x12D);
-        assert_eq!(REG_TOPOLOGY_PRESET, 0xE2);
+        assert_eq!(REG_COUPLING_MASK, 0xE3);
         assert_eq!(REG_TORQUE_ENABLE, 0x12C);
         assert_eq!(REG_COMMAND_BLOCK, 0x12C);
         assert_eq!(COMMAND_BLOCK_LEN, 16);

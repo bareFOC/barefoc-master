@@ -4,13 +4,13 @@
 //! `ALIGNED_OFFSETS`, `aligned_offset()`) and
 //! `barefoc-comms/barefoc-multibus/src/profile.rs` (`reg_offset`,
 //! `REG_MOTOR_SELECT`, `REG_CALIB_CMD`, `REG_SAVE_CONFIG`,
-//! `REG_TOPOLOGY_MODE`) without pulling motor-control math or driver crates
+//! `REG_COUPLING_MASK_OFFSET`) without pulling motor-control math or driver crates
 //! into a host MCU binary.
 //!
 //! Every register in [`RegisterId::ALL`] occupies a strict 4-byte-aligned,
 //! non-overlapping slot at [`RegisterId::aligned_offset`].
 
-use crate::registers::{CMD_SAVE_CONFIG, TopologyPreset};
+use crate::registers::CMD_SAVE_CONFIG;
 use crate::transport::{Transport, TransportError};
 
 /// SimpleFOC universal register identifiers matching `barefoc-drivers` 1:1 (`0x00`..`0xB4`).
@@ -517,8 +517,20 @@ pub const REG_CALIB_CMD: u16 = RegisterId::CalibCommand.aligned_offset();
 /// Universal register offset for SaveConfig command trigger (non-overlapping, 4-byte aligned).
 pub const REG_SAVE_CONFIG: u16 = RegisterId::ALIGNED_SPAN;
 
-/// Universal register offset for TopologyMode selection (non-overlapping, 4-byte aligned).
-pub const REG_TOPOLOGY_MODE: u16 = RegisterId::ALIGNED_SPAN + 4;
+/// Byte offset of `CouplingMask` in the generic MultiBus register profile.
+///
+/// The logical control-table address is `REG_COUPLING_MASK` (`0xE3`); the generic
+/// profile uses 4-byte-aligned byte offsets, so the extension slot is used here.
+pub const REG_COUPLING_MASK_OFFSET: u16 = RegisterId::ALIGNED_SPAN + 4;
+
+/// Clamp a coupling bitmask to the valid 1-DOF/2-DOF combinations.
+const fn clamp_coupling_mask(mask: u8) -> u8 {
+    let mut mask = mask & 0x07;
+    if mask & 0x04 != 0 && mask & 0x03 != 0 {
+        mask &= !0x04;
+    }
+    mask
+}
 
 /// Host-side client for a node running the 4-byte-aligned SimpleFOC MultiBus profile.
 ///
@@ -693,13 +705,21 @@ impl<T: Transport> SimpleFocClient<T> {
             .write(self.node, REG_SAVE_CONFIG, &[CMD_SAVE_CONFIG])
     }
 
-    /// Switch the multi-motor kinematics topology (`REG_TOPOLOGY_MODE`).
-    pub fn set_topology_mode(
-        &mut self,
-        preset: TopologyPreset,
-    ) -> Result<(), TransportError<T::Error>> {
+    /// Write the 1-DOF/2-DOF coupling bitmask (`REG_COUPLING_MASK`, `0xE3`).
+    ///
+    /// Unsupported bits and the conflicting `0x04` combination are clamped on
+    /// the host side before transmission.
+    pub fn set_coupling_mask(&mut self, mask: u8) -> Result<(), TransportError<T::Error>> {
         self.transport
-            .write(self.node, REG_TOPOLOGY_MODE, &[preset as u8])
+            .write(self.node, REG_COUPLING_MASK_OFFSET, &[clamp_coupling_mask(mask)])
+    }
+
+    /// Read the current coupling bitmask (`REG_COUPLING_MASK`, `0xE3`).
+    pub fn coupling_mask(&mut self) -> Result<u8, TransportError<T::Error>> {
+        let mut buf = [0u8; 1];
+        self.transport
+            .read(self.node, REG_COUPLING_MASK_OFFSET, &mut buf)?;
+        Ok(buf[0])
     }
 }
 
@@ -724,7 +744,7 @@ mod tests {
         assert_eq!(REG_MOTOR_SELECT, reg_offset(RegisterId::MotorSelect));
         assert_eq!(REG_CALIB_CMD, reg_offset(RegisterId::CalibCommand));
         assert_eq!(REG_SAVE_CONFIG, RegisterId::ALIGNED_SPAN);
-        assert_eq!(REG_TOPOLOGY_MODE, RegisterId::ALIGNED_SPAN + 4);
+        assert_eq!(REG_COUPLING_MASK_OFFSET, RegisterId::ALIGNED_SPAN + 4);
     }
 
     #[test]
@@ -768,6 +788,25 @@ mod tests {
             assert_eq!(client.present_bus_voltage().unwrap(), 11.8);
             assert_eq!(client.present_temperature().unwrap(), 42.5);
             client.save_config().unwrap();
+        }
+        bus.done();
+    }
+
+    #[test]
+    fn simplefoc_client_coupling_mask_roundtrip() {
+        let off = REG_COUPLING_MASK_OFFSET.to_be_bytes();
+        let expectations = [
+            I2cTx::write(NODE, std::vec![off[0], off[1], 0x03]),
+            I2cTx::write(NODE, std::vec![off[0], off[1], 0x01]),
+            I2cTx::write_read(NODE, std::vec![off[0], off[1]], std::vec![0x01]),
+        ];
+        let mut bus = I2cMock::new(&expectations);
+        {
+            let mut client = SimpleFocClient::new(NODE, I2cTransport::<_, 18>::new(&mut bus));
+            client.set_coupling_mask(0x03).unwrap();
+            // 0x05 conflicts (bit 2 with bit 0) and is clamped to 0x01.
+            client.set_coupling_mask(0x05).unwrap();
+            assert_eq!(client.coupling_mask().unwrap(), 0x01);
         }
         bus.done();
     }

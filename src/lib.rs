@@ -17,10 +17,10 @@
 //! # Example
 //!
 //! ```ignore
-//! use barefoc_master::{ControlTableClient, FishyServoNode, TopologyPreset, REG_PRESENT_POSITION};
+//! use barefoc_master::{ControlTableClient, FishyServoNode, REG_PRESENT_POSITION};
 //!
 //! let mut node = FishyServoNode::new(0x40, transport);
-//! node.set_topology_mode(TopologyPreset::Independent4x1Dof)?;
+//! node.set_coupling_mask(0x00)?;
 //! node.set_joint_target(0, 1.5708)?;
 //! let angle = node.present_position()?;
 //! # Ok::<(), barefoc_master::ClientError<embedded_hal::i2c::ErrorKind>>(())
@@ -43,21 +43,21 @@ pub mod transport;
 
 pub use client::{BoundsError, ClientError, ControlTableClient};
 pub use multibus::{
-    reg_offset, RegisterId, SimpleFocClient, REG_CALIB_CMD, REG_MOTOR_SELECT, REG_SAVE_CONFIG,
-    REG_TOPOLOGY_MODE,
+    reg_offset, RegisterId, SimpleFocClient, REG_CALIB_CMD, REG_COUPLING_MASK_OFFSET,
+    REG_MOTOR_SELECT, REG_SAVE_CONFIG,
 };
 pub use proxies::{BldcFocNode, FishyServoNode};
 pub use registers::{
-    error_flags, CommandBlock, OperatingMode, SensorStatus, TopologyPreset, BROADCAST_ID,
-    CMD_SAVE_CONFIG, COMMAND_BLOCK_LEN, CONTROL_TABLE_SIZE, DXL2_HEADER, INST_ACTION, INST_PING,
-    INST_READ, INST_SYNC_WRITE, INST_WRITE, MAX_JOINTS, REG_ACCELERATION_LIMIT, REG_COMMAND_BLOCK,
-    REG_CURRENT_LIMIT, REG_FIRMWARE_VERSION, REG_GOAL_CURRENT, REG_GOAL_POSITION,
+    error_flags, CommandBlock, OperatingMode, SensorStatus, BROADCAST_ID, CMD_SAVE_CONFIG,
+    COMMAND_BLOCK_LEN, CONTROL_TABLE_SIZE, DXL2_HEADER, INST_ACTION, INST_PING, INST_READ,
+    INST_SYNC_WRITE, INST_WRITE, MAX_JOINTS, REG_ACCELERATION_LIMIT, REG_COMMAND_BLOCK,
+    REG_COUPLING_MASK, REG_CURRENT_LIMIT, REG_FIRMWARE_VERSION, REG_GOAL_CURRENT, REG_GOAL_POSITION,
     REG_GOAL_VELOCITY, REG_GOAL_VOLTAGE, REG_HARDWARE_ERROR_STATUS, REG_HARDWARE_UID,
     REG_JOINT_TARGET_BASE, REG_MAX_BUS_VOLTAGE, REG_MAX_POSITION_LIMIT, REG_MIN_BUS_VOLTAGE,
     REG_MIN_POSITION_LIMIT, REG_MODEL_NUMBER, REG_OPERATING_MODE, REG_PRESENT_BUS_VOLTAGE,
     REG_PRESENT_CURRENT, REG_PRESENT_POSITION, REG_PRESENT_TEMPERATURE, REG_PRESENT_VELOCITY,
     REG_PRESENT_VOLTAGE, REG_REBOOT_CMD, REG_SAVE_CONFIG_CMD, REG_TEMPERATURE_LIMIT,
-    REG_TOPOLOGY_PRESET, REG_TORQUE_ENABLE, REG_VELOCITY_LIMIT, REG_VOLTAGE_LIMIT,
+    REG_TORQUE_ENABLE, REG_VELOCITY_LIMIT, REG_VOLTAGE_LIMIT,
 };
 pub use scanner::{BusScanner, NodeDescriptor, MAX_NODES};
 pub use shadow::ShadowWriter;
