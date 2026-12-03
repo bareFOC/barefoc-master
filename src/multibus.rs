@@ -523,13 +523,31 @@ pub const REG_SAVE_CONFIG: u16 = RegisterId::ALIGNED_SPAN;
 /// profile uses 4-byte-aligned byte offsets, so the extension slot is used here.
 pub const REG_COUPLING_MASK_OFFSET: u16 = RegisterId::ALIGNED_SPAN + 4;
 
-/// Clamp a coupling bitmask to the valid 1-DOF/2-DOF combinations.
+/// Clamp a coupling bitmask to non-overlapping 1-DOF/2-DOF combinations.
 const fn clamp_coupling_mask(mask: u8) -> u8 {
-    let mut mask = mask & 0x07;
-    if mask & 0x04 != 0 && mask & 0x03 != 0 {
-        mask &= !0x04;
+    const PAIRS: [(u8, u8, u8); 6] = [
+        (0x01, 0, 1),
+        (0x02, 2, 3),
+        (0x04, 1, 2),
+        (0x08, 0, 2),
+        (0x10, 0, 3),
+        (0x20, 1, 3),
+    ];
+    let mut out = 0u8;
+    let mut used = 0u8;
+    let mut i = 0;
+    while i < PAIRS.len() {
+        let (bit, a, b) = PAIRS[i];
+        if (mask & bit) != 0 {
+            let pair_motors = (1u8 << a) | (1u8 << b);
+            if (used & pair_motors) == 0 {
+                out |= bit;
+                used |= pair_motors;
+            }
+        }
+        i += 1;
     }
-    mask
+    out
 }
 
 /// Host-side client for a node running the 4-byte-aligned SimpleFOC MultiBus profile.
@@ -798,7 +816,8 @@ mod tests {
         let expectations = [
             I2cTx::write(NODE, std::vec![off[0], off[1], 0x03]),
             I2cTx::write(NODE, std::vec![off[0], off[1], 0x01]),
-            I2cTx::write_read(NODE, std::vec![off[0], off[1]], std::vec![0x01]),
+            I2cTx::write(NODE, std::vec![off[0], off[1], 0x08]),
+            I2cTx::write_read(NODE, std::vec![off[0], off[1]], std::vec![0x08]),
         ];
         let mut bus = I2cMock::new(&expectations);
         {
@@ -806,7 +825,8 @@ mod tests {
             client.set_coupling_mask(0x03).unwrap();
             // 0x05 conflicts (bit 2 with bit 0) and is clamped to 0x01.
             client.set_coupling_mask(0x05).unwrap();
-            assert_eq!(client.coupling_mask().unwrap(), 0x01);
+            client.set_coupling_mask(0x08).unwrap();
+            assert_eq!(client.coupling_mask().unwrap(), 0x08);
         }
         bus.done();
     }
