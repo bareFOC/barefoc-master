@@ -8,7 +8,10 @@ rust-version = "1.75"
 description = "no_std, zero-heap host-side master controller SDK for discovering, synchronizing, and commanding multi-axis BareFOC actuator nodes over multidrop buses."
 
 [dependencies]
-barefoc-registers = { path = "../barefoc-registers" }
+# Resolved from the bareFOC organization (not a sibling checkout) so this crate is
+# consumable on its own, e.g. as a git dependency of Rocky Studio. Bump the
+# revision together with any barefoc-registers change.
+barefoc-registers = { git = "https://github.com/bareFOC/barefoc-registers.git", rev = "79e6d96b9230a523e3a2f83e0d8c21fd1c583deb" }
 embedded-hal = "1.0"
 embedded-io = "0.6"
 heapless = "0.8"
