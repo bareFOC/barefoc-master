@@ -276,11 +276,31 @@ pub enum RegisterId {
     CalibStallThresh = 0xB3,
     /// Kinematics: flash storage status - RO (1 byte).
     FlashStatus = 0xB4,
+    /// Kinematics: alpha-axis ADRC controller bandwidth ωc - R/W (float, 4 bytes).
+    AdrcAlphaOmegaC = 0xE5,
+    /// Kinematics: alpha-axis ADRC observer bandwidth ωo - R/W (float, 4 bytes).
+    AdrcAlphaOmegaO = 0xE6,
+    /// Kinematics: alpha-axis ADRC nominal control gain b0 - R/W (float, 4 bytes).
+    AdrcAlphaB0 = 0xE7,
+    /// Kinematics: alpha-axis ADRC symmetric output limit - R/W (float, 4 bytes).
+    AdrcAlphaLim = 0xE8,
+    /// Kinematics: beta-axis ADRC controller bandwidth ωc - R/W (float, 4 bytes).
+    AdrcBetaOmegaC = 0xE9,
+    /// Kinematics: beta-axis ADRC observer bandwidth ωo - R/W (float, 4 bytes).
+    AdrcBetaOmegaO = 0xEA,
+    /// Kinematics: beta-axis ADRC nominal control gain b0 - R/W (float, 4 bytes).
+    AdrcBetaB0 = 0xEB,
+    /// Kinematics: beta-axis ADRC symmetric output limit - R/W (float, 4 bytes).
+    AdrcBetaLim = 0xEC,
+    /// Kinematics: alpha-axis outer-controller selector (`0`=PID, `1`=ADRC) - R/W (1 byte).
+    OuterControllerAlpha = 0xED,
+    /// Kinematics: beta-axis outer-controller selector (`0`=PID, `1`=ADRC) - R/W (1 byte).
+    OuterControllerBeta = 0xEE,
 }
 
 impl RegisterId {
-    /// Complete ordered list of all 128 [`RegisterId`] variants.
-    pub const ALL: [RegisterId; 128] = [
+    /// Complete ordered list of all 138 [`RegisterId`] variants.
+    pub const ALL: [RegisterId; 138] = [
         RegisterId::Status,
         RegisterId::Target,
         RegisterId::EnableAll,
@@ -409,6 +429,16 @@ impl RegisterId {
         RegisterId::CalibSweepVel,
         RegisterId::CalibStallThresh,
         RegisterId::FlashStatus,
+        RegisterId::AdrcAlphaOmegaC,
+        RegisterId::AdrcAlphaOmegaO,
+        RegisterId::AdrcAlphaB0,
+        RegisterId::AdrcAlphaLim,
+        RegisterId::AdrcBetaOmegaC,
+        RegisterId::AdrcBetaOmegaO,
+        RegisterId::AdrcBetaB0,
+        RegisterId::AdrcBetaLim,
+        RegisterId::OuterControllerAlpha,
+        RegisterId::OuterControllerBeta,
     ];
 
     /// Return the expected binary payload size in bytes for this register.
@@ -435,7 +465,9 @@ impl RegisterId {
             | RegisterId::CalibProgress
             | RegisterId::LutStatus
             | RegisterId::CalibCommand
-            | RegisterId::FlashStatus => 1,
+            | RegisterId::FlashStatus
+            | RegisterId::OuterControllerAlpha
+            | RegisterId::OuterControllerBeta => 1,
 
             RegisterId::LutPoints | RegisterId::LutPointIndex | RegisterId::HardwareErrorStatus => {
                 2
@@ -452,11 +484,11 @@ impl RegisterId {
     }
 
     /// Precomputed 4-byte-aligned, non-overlapping byte offsets for [`RegisterId::ALL`].
-    pub const ALIGNED_OFFSETS: [u16; 128] = {
-        let mut offsets = [0u16; 128];
+    pub const ALIGNED_OFFSETS: [u16; 138] = {
+        let mut offsets = [0u16; 138];
         let mut cursor = 0usize;
         let mut i = 0usize;
-        while i < 128 {
+        while i < 138 {
             offsets[i] = cursor as u16;
             let size = Self::ALL[i].expected_size();
             let stride = (size + 3) & !3;
@@ -468,7 +500,7 @@ impl RegisterId {
 
     /// Total byte span occupied by all registers in [`RegisterId::ALL`], 4-byte aligned.
     pub const ALIGNED_SPAN: u16 = {
-        let last_idx = 127usize;
+        let last_idx = 137usize;
         let last_off = Self::ALIGNED_OFFSETS[last_idx] as usize;
         let last_stride = (Self::ALL[last_idx].expected_size() + 3) & !3;
         (last_off + last_stride) as u16
@@ -478,7 +510,7 @@ impl RegisterId {
     /// in a MultiBus `RegMap`.
     pub const fn aligned_offset(self) -> u16 {
         let mut i = 0usize;
-        while i < 128 {
+        while i < 138 {
             if Self::ALL[i] as u8 == self as u8 {
                 return Self::ALIGNED_OFFSETS[i];
             }
@@ -490,7 +522,7 @@ impl RegisterId {
     /// Resolve a 4-byte-aligned byte offset back to its [`RegisterId`].
     pub const fn from_aligned_offset(offset: u16) -> Option<Self> {
         let mut i = 0usize;
-        while i < 128 {
+        while i < 138 {
             if Self::ALIGNED_OFFSETS[i] == offset {
                 return Some(Self::ALL[i]);
             }
