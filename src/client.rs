@@ -9,7 +9,11 @@
 
 use core::fmt;
 
-use crate::registers::{CommandBlock, CONTROL_TABLE_SIZE, REG_COMMAND_BLOCK};
+use crate::registers::{
+    BurstBlock, CommandBlock, CONTROL_TABLE_SIZE, REG_CMD_APPLY_CONFIG, REG_COMMAND_BLOCK,
+    REG_CONFIG_GENERATION,
+};
+use barefoc_registers::CMD_APPLY_CONFIG;
 use crate::transport::{Transport, TransportError};
 
 /// A bulk register access would leave the 512-byte control table.
@@ -212,6 +216,68 @@ impl<T: Transport> ControlTableClient<T> {
         let bytes = cmd.to_bytes();
         self.write_bytes(REG_COMMAND_BLOCK, &bytes)
     }
+
+    /// Burst-read an entire [`BurstBlock`] span in one transport read.
+    ///
+    /// Returns [`BoundsError`] when the block lies outside the control
+    /// table or `out` cannot hold `block.len` bytes.
+    ///
+    /// Upstream: contiguous Dynamixel-style block reads of the
+    /// standardized ControlTable (`barefoc-registers::BurstBlock`).
+    pub fn read_burst_block(
+        &mut self,
+        block: BurstBlock,
+        out: &mut [u8],
+    ) -> Result<(), ClientError<T::Error>> {
+        if !block.is_valid() {
+            return Err(BoundsError::OutOfBounds {
+                address: block.offset,
+                length: block.len as usize,
+            }
+            .into());
+        }
+        self.read_bytes(block.offset, block.len as usize, out)
+    }
+
+    /// Burst-write an entire [`BurstBlock`] span in one transport write.
+    ///
+    /// `bytes` must be exactly `block.len` long; a mismatch is rejected
+    /// with [`BoundsError`] before anything reaches the wire.
+    ///
+    /// Upstream: contiguous Dynamixel-style block writes of the
+    /// standardized ControlTable (`barefoc-registers::BurstBlock`).
+    pub fn write_burst_block(
+        &mut self,
+        block: BurstBlock,
+        bytes: &[u8],
+    ) -> Result<(), ClientError<T::Error>> {
+        if !block.is_valid() || bytes.len() != block.len as usize {
+            return Err(BoundsError::OutOfBounds {
+                address: block.offset,
+                length: bytes.len(),
+            }
+            .into());
+        }
+        self.write_bytes(block.offset, bytes)
+    }
+
+    /// Trigger a transactional firmware-side config apply
+    /// (`CMD_APPLY_CONFIG` to `REG_CMD_APPLY_CONFIG`).
+    ///
+    /// Stage profile changes first (e.g. via
+    /// [`Self::write_burst_block`] over `RUNTIME_PROFILE_BURST_BLOCKS`),
+    /// then call this: firmware validates the staged table as a whole
+    /// and commits atomically at the next safe tick boundary, bumping
+    /// `REG_CONFIG_GENERATION` (see [`Self::read_config_generation`]).
+    /// Distinct from save-to-Flash (`REG_SAVE_CONFIG_CMD`).
+    pub fn apply_config(&mut self) -> Result<(), ClientError<T::Error>> {
+        self.write_u8(REG_CMD_APPLY_CONFIG, CMD_APPLY_CONFIG)
+    }
+
+    /// Read the applied-config generation counter (`REG_CONFIG_GENERATION`).
+    pub fn read_config_generation(&mut self) -> Result<u32, ClientError<T::Error>> {
+        self.read_u32(REG_CONFIG_GENERATION)
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +416,61 @@ mod tests {
         {
             let mut client = ControlTableClient::new(NODE, I2cTransport::<_, 32>::new(&mut bus));
             client.write_command_block(&cmd).unwrap();
+        }
+        bus.done();
+    }
+
+    #[test]
+    fn write_burst_block_sends_one_contiguous_write() {
+        use crate::registers::{BURST_BLOCK_LIMITS_GAINS, BURST_BLOCK_SENSOR_BUS};
+        let payload = [0xA5u8; 64];
+        let mut frame = std::vec![0x00, 0x20];
+        frame.extend_from_slice(&payload);
+        let expectations = [I2cTx::write(NODE, frame)];
+        let mut bus = I2cMock::new(&expectations);
+        {
+            let mut client = ControlTableClient::new(NODE, I2cTransport::<_, 80>::new(&mut bus));
+            client
+                .write_burst_block(BURST_BLOCK_SENSOR_BUS, &payload)
+                .unwrap();
+            // Length mismatch rejected before hitting the wire.
+            assert!(matches!(
+                client.write_burst_block(BURST_BLOCK_LIMITS_GAINS, &payload),
+                Err(ClientError::Bounds(_))
+            ));
+        }
+        bus.done();
+    }
+
+    #[test]
+    fn read_burst_block_reads_whole_span() {
+        use crate::registers::BURST_BLOCK_COMMAND;
+        let expectations = [I2cTx::write_read(
+            NODE,
+            std::vec![0x01, 0x2C],
+            std::vec![5u8; 16],
+        )];
+        let mut bus = I2cMock::new(&expectations);
+        {
+            let mut client = ControlTableClient::new(NODE, I2cTransport::<_, 32>::new(&mut bus));
+            let mut buf = [0u8; 16];
+            client.read_burst_block(BURST_BLOCK_COMMAND, &mut buf).unwrap();
+            assert_eq!(buf, [5u8; 16]);
+        }
+        bus.done();
+    }
+
+    #[test]
+    fn apply_config_triggers_and_generation_reads_back() {
+        let expectations = [
+            I2cTx::write(NODE, std::vec![0x00, 0xE0, 0x01]),
+            I2cTx::write_read(NODE, std::vec![0x01, 0xFC], std::vec![7, 0, 0, 0]),
+        ];
+        let mut bus = I2cMock::new(&expectations);
+        {
+            let mut client = ControlTableClient::new(NODE, I2cTransport::<_, 18>::new(&mut bus));
+            client.apply_config().unwrap();
+            assert_eq!(client.read_config_generation().unwrap(), 7);
         }
         bus.done();
     }
