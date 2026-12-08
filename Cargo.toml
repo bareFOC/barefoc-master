@@ -14,6 +14,8 @@ description = "no_std, zero-heap host-side master controller SDK for discovering
 # rev (79e6d96) for standalone consumption; re-pin or publish once the
 # registers change containing BurstBlock/CMD_APPLY_CONFIG is pushed.
 barefoc-registers = { path = "../barefoc-registers" }
+# Neutral wire codec / device server shared with bareBoot host tools.
+bareboot-passthrough = { path = "../bareBoot/crates/bareboot-passthrough", default-features = false }
 embedded-hal = "1.0"
 embedded-io = "0.6"
 heapless = "0.8"

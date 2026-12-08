@@ -17,17 +17,19 @@
 //!   [`response_opcode`]`(opcode)` (MSB set).
 //! - In a request `[hi, lo]` is the big-endian 16-bit register pointer. In a
 //!   response `hi` is the typed [`StatusCode`] and `lo` is a sub-status /
-//!   reserved flag byte.
+//!   reserved flag byte. Raw transfers (protocol v1.1) instead use
+//!   [`Frame::raw_write`] / [`Frame::raw_read`] with
+//!   [`OP_RAW_WRITE`] / [`OP_RAW_READ`].
 //! - Payload bytes use the control table's little-endian encoding; the maximum
-//!   payload is [`MAX_STREAM_PAYLOAD`] (128 bytes), so the largest frame is
+//!   payload is [`PT_MAX_PAYLOAD`] (128 bytes), so the largest frame is
 //!   [`MAX_FRAME_LEN`] (138 bytes).
 //! - `crc16` is CRC-16/CCITT-FALSE (poly `0x1021`, init `0xFFFF`, no
 //!   reflection, final XOR `0x0000`) over bytes `0..8+len`, appended
 //!   **little-endian**.
 //!
-//! The device server lives in the separate `barefoc-passthrough` crate
-//! (`barefoc-comms/barefoc-passthrough`); both sides share the codec and the
-//! constants defined here.
+//! The codec and device server live in the neutral `bareboot-passthrough`
+//! crate (`bareBoot/crates/bareboot-passthrough`); this module re-exports them
+//! so `barefoc-master` keeps a single source of truth for the wire format.
 //!
 //! Upstream: `barefoc-master/src/transport.rs` (`Transport`, framed stream),
 //! `barefoc-master/src/sync.rs` (CRC helpers, broadcast disarm),
@@ -35,540 +37,23 @@
 //! There is no C++ equivalent: this is a BareFOC-native protocol introduced by
 //! the `bus-passthrough` OpenSpec change.
 
-use embedded_io::{ErrorType as IoErrorType, Read as IoRead, Write as IoWrite};
+pub use bareboot_passthrough::{
+    bus_kind, crc16_ccitt, decode_frame, encode_frame, response_opcode, BusAccess, BusKind,
+    DeviceInfo, Frame, FrameError, LocalControlTable, PassthroughFramer, PassthroughServer,
+    ScanMask, StatusCode, BUS_BROADCAST_ALL, BUS_CAN_BASE, BUS_CAN_LAST, BUS_CAP_CAN,
+    BUS_CAP_I2C, BUS_CAP_LOCAL, BUS_CAP_UART, BUS_I2C_BASE, BUS_I2C_LAST, BUS_LOCAL,
+    BUS_UART_BASE, BUS_UART_LAST, DEFAULT_WATCHDOG_MS, DEVICE_INFO_LEN, LOCAL_REG_CAPABILITIES,
+    LOCAL_REG_ERROR_FLAGS, LOCAL_REG_FIRMWARE_VERSION, LOCAL_REG_MODE_STATE,
+    LOCAL_REG_TEMPERATURE, LOCAL_REG_WATCHDOG_TIMEOUT_MS, MAX_FRAME_LEN, OP_EMERGENCY_STOP,
+    OP_ENTER, OP_EXIT, OP_GET_INFO, OP_KEEPALIVE, OP_PING, OP_RAW_READ, OP_RAW_WRITE, OP_READ,
+    OP_SCAN_BUS, OP_SYNC_WRITE, OP_WRITE, PROTOCOL_VERSION, PT_CRC_LEN, PT_HEADER_LEN,
+    PT_MAX_PAYLOAD, PT_OVERHEAD, PT_SYNC, RESP_EMERGENCY_STOP, RESP_ENTER, RESP_EXIT,
+    RESP_GET_INFO, RESP_KEEPALIVE, RESP_PING, RESP_RAW_READ, RESP_RAW_WRITE, RESP_READ,
+    RESP_SCAN_BUS, RESP_SYNC_WRITE, RESP_WRITE, RESPONSE_FLAG, SCAN_MASK_LEN,
+};
 
 use crate::registers::{BROADCAST_ID, REG_TORQUE_ENABLE};
-use crate::transport::{Transport, TransportError, MAX_STREAM_PAYLOAD};
-
-/// Synchronization byte of every passthrough frame.
-pub const PT_SYNC: u8 = 0xA5;
-/// Current passthrough protocol version.
-pub const PROTOCOL_VERSION: u8 = 0x01;
-/// Number of header bytes before the payload.
-pub const PT_HEADER_LEN: usize = 8;
-/// Number of trailing CRC bytes.
-pub const PT_CRC_LEN: usize = 2;
-/// Fixed framing overhead (header + CRC).
-pub const PT_OVERHEAD: usize = PT_HEADER_LEN + PT_CRC_LEN;
-/// Maximum payload carried by one passthrough frame (capped at `u8::MAX`
-/// because the wire length field is one byte).
-pub const PT_MAX_PAYLOAD: usize = if MAX_STREAM_PAYLOAD > u8::MAX as usize {
-    u8::MAX as usize
-} else {
-    MAX_STREAM_PAYLOAD
-};
-/// Largest complete passthrough frame (`8 + PT_MAX_PAYLOAD + 2`).
-pub const MAX_FRAME_LEN: usize = PT_HEADER_LEN + PT_MAX_PAYLOAD + PT_CRC_LEN;
-/// Mask applied to a request opcode to obtain its response opcode.
-pub const RESPONSE_FLAG: u8 = 0x80;
-
-/// Request opcode: link/status ping (no bus transaction).
-pub const OP_PING: u8 = 0x01;
-/// Request opcode: enter safety-gated passthrough mode.
-pub const OP_ENTER: u8 = 0x02;
-/// Request opcode: exit passthrough mode and disarm all buses.
-pub const OP_EXIT: u8 = 0x03;
-/// Request opcode: capability / version negotiation.
-pub const OP_GET_INFO: u8 = 0x04;
-/// Request opcode: register read on the selected bus.
-pub const OP_READ: u8 = 0x10;
-/// Request opcode: register write on the selected bus.
-pub const OP_WRITE: u8 = 0x11;
-/// Request opcode: atomic raw packet dispatch (`send_packet`).
-pub const OP_SYNC_WRITE: u8 = 0x12;
-/// Request opcode: single-frame I2C address discovery.
-pub const OP_SCAN_BUS: u8 = 0x20;
-/// Request opcode: refresh the device watchdog without a bus transaction.
-pub const OP_KEEPALIVE: u8 = 0x30;
-/// Request opcode: emergency disarm; leaves passthrough mode.
-pub const OP_EMERGENCY_STOP: u8 = 0x31;
-
-/// Response opcode: ping.
-pub const RESP_PING: u8 = OP_PING | RESPONSE_FLAG;
-/// Response opcode: enter.
-pub const RESP_ENTER: u8 = OP_ENTER | RESPONSE_FLAG;
-/// Response opcode: exit.
-pub const RESP_EXIT: u8 = OP_EXIT | RESPONSE_FLAG;
-/// Response opcode: capability response.
-pub const RESP_GET_INFO: u8 = OP_GET_INFO | RESPONSE_FLAG;
-/// Response opcode: register read reply.
-pub const RESP_READ: u8 = OP_READ | RESPONSE_FLAG;
-/// Response opcode: register write ACK.
-pub const RESP_WRITE: u8 = OP_WRITE | RESPONSE_FLAG;
-/// Response opcode: raw packet ACK.
-pub const RESP_SYNC_WRITE: u8 = OP_SYNC_WRITE | RESPONSE_FLAG;
-/// Response opcode: I2C address bitmask.
-pub const RESP_SCAN_BUS: u8 = OP_SCAN_BUS | RESPONSE_FLAG;
-/// Response opcode: keepalive ACK.
-pub const RESP_KEEPALIVE: u8 = OP_KEEPALIVE | RESPONSE_FLAG;
-/// Response opcode: emergency-stop ACK.
-pub const RESP_EMERGENCY_STOP: u8 = OP_EMERGENCY_STOP | RESPONSE_FLAG;
-
-/// First I2C bus ID (`I2C0`).
-pub const BUS_I2C_BASE: u8 = 0x00;
-/// Last I2C bus ID (`I2C15`).
-pub const BUS_I2C_LAST: u8 = 0x0F;
-/// First UART bus ID (`UART0`).
-pub const BUS_UART_BASE: u8 = 0x10;
-/// Last UART bus ID (`UART15`).
-pub const BUS_UART_LAST: u8 = 0x1F;
-/// First CAN bus ID (`CAN0`); reserved in protocol v1.
-pub const BUS_CAN_BASE: u8 = 0x20;
-/// Last CAN bus ID (`CAN15`); reserved in protocol v1.
-pub const BUS_CAN_LAST: u8 = 0x2F;
-/// Local flight-controller control-table bus ID.
-pub const BUS_LOCAL: u8 = 0xF0;
-/// Broadcast-to-all-buses ID (used for disarm and mode entry verification).
-pub const BUS_BROADCAST_ALL: u8 = 0xFF;
-
-/// Capability bit for I2C buses in [`DeviceInfo::supported_buses`].
-pub const BUS_CAP_I2C: u32 = 1 << 0;
-/// Capability bit for UART buses in [`DeviceInfo::supported_buses`].
-pub const BUS_CAP_UART: u32 = 1 << 1;
-/// Capability bit for CAN buses in [`DeviceInfo::supported_buses`].
-pub const BUS_CAP_CAN: u32 = 1 << 2;
-/// Capability bit for the local flight-controller bus.
-pub const BUS_CAP_LOCAL: u32 = 1 << 3;
-
-/// Local FC register: passthrough mode state (`u8`: `0` normal, `1` active).
-pub const LOCAL_REG_MODE_STATE: u16 = 0x00;
-/// Local FC register: firmware version (`u32`).
-pub const LOCAL_REG_FIRMWARE_VERSION: u16 = 0x02;
-/// Local FC register: capability bitmask (`u32`).
-pub const LOCAL_REG_CAPABILITIES: u16 = 0x08;
-/// Local FC register: error flags (`u32`).
-pub const LOCAL_REG_ERROR_FLAGS: u16 = 0x0C;
-/// Local FC register: thermal telemetry, degrees Celsius (`f32`).
-pub const LOCAL_REG_TEMPERATURE: u16 = 0x10;
-/// Local FC register: passthrough watchdog timeout mirror, milliseconds (`u16`).
-pub const LOCAL_REG_WATCHDOG_TIMEOUT_MS: u16 = 0x14;
-
-/// Number of bytes in an encoded [`DeviceInfo`] payload.
-pub const DEVICE_INFO_LEN: usize = 11;
-/// Number of bytes in a 128-address I2C scan bitmask.
-pub const SCAN_MASK_LEN: usize = 16;
-/// Default passthrough watchdog timeout in milliseconds.
-pub const DEFAULT_WATCHDOG_MS: u16 = 500;
-
-/// Typed status code carried in `reg_hi` of a response frame.
-///
-/// Upstream: `barefoc-comms/barefoc-multibus/src/client.rs` (`ClientError`)
-/// and `barefoc-master/src/transport.rs` (`TransportError`), reduced to a
-/// single-byte wire code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum StatusCode {
-    /// Transaction succeeded.
-    Ok = 0x00,
-    /// A downstream node (or the FC) reported torque enabled at mode entry.
-    NotDisarmed = 0x01,
-    /// Command received while passthrough mode is inactive.
-    NotInPassthrough = 0x02,
-    /// The bus ID is not routed by the device.
-    InvalidBus = 0x03,
-    /// Downstream bus did not acknowledge.
-    BusNak = 0x04,
-    /// Downstream bus transaction timed out.
-    BusTimeout = 0x05,
-    /// Downstream bus is owned by another task.
-    BusBusy = 0x06,
-    /// Payload length is zero or exceeds the frame MTU.
-    InvalidLength = 0x07,
-    /// Frame CRC-16 did not match.
-    InvalidCrc = 0x08,
-    /// Opcode is unknown or not permitted.
-    UnsupportedOpcode = 0x09,
-    /// Frame version is not [`PROTOCOL_VERSION`].
-    UnsupportedVersion = 0x0A,
-    /// Device-side execution or safety fault.
-    ExecutionFault = 0x0B,
-}
-
-impl StatusCode {
-    /// Convert a wire byte into a status code; unknown values are reported as
-    /// [`StatusCode::ExecutionFault`].
-    pub const fn from_byte(byte: u8) -> Self {
-        match byte {
-            0x00 => Self::Ok,
-            0x01 => Self::NotDisarmed,
-            0x02 => Self::NotInPassthrough,
-            0x03 => Self::InvalidBus,
-            0x04 => Self::BusNak,
-            0x05 => Self::BusTimeout,
-            0x06 => Self::BusBusy,
-            0x07 => Self::InvalidLength,
-            0x08 => Self::InvalidCrc,
-            0x09 => Self::UnsupportedOpcode,
-            0x0A => Self::UnsupportedVersion,
-            _ => Self::ExecutionFault,
-        }
-    }
-
-    /// Wire byte of this status code.
-    pub const fn as_byte(self) -> u8 {
-        self as u8
-    }
-
-    /// Human-readable description, used for [`TransportError::Protocol`].
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::Ok => "passthrough ok",
-            Self::NotDisarmed => "passthrough entry refused: not disarmed",
-            Self::NotInPassthrough => "passthrough mode is not active",
-            Self::InvalidBus => "passthrough bus is not routed",
-            Self::BusNak => "passthrough downstream bus no-acknowledge",
-            Self::BusTimeout => "passthrough downstream bus timeout",
-            Self::BusBusy => "passthrough downstream bus busy",
-            Self::InvalidLength => "passthrough invalid payload length",
-            Self::InvalidCrc => "passthrough frame CRC mismatch",
-            Self::UnsupportedOpcode => "passthrough unsupported opcode",
-            Self::UnsupportedVersion => "passthrough unsupported protocol version",
-            Self::ExecutionFault => "passthrough execution fault",
-        }
-    }
-}
-
-/// Partitioned bus identifier classes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BusKind {
-    /// I2C bus `0x00..=0x0F`.
-    I2c,
-    /// UART bus `0x10..=0x1F` (framed register protocol only).
-    Uart,
-    /// CAN bus `0x20..=0x2F` (reserved in v1).
-    Can,
-    /// Local flight-controller control table (`0xF0`).
-    Local,
-    /// All buses (`0xFF`).
-    BroadcastAll,
-    /// Unassigned / reserved bus ID.
-    Invalid,
-}
-
-/// Classify a raw bus ID.
-pub const fn bus_kind(bus: u8) -> BusKind {
-    match bus {
-        BUS_I2C_BASE..=BUS_I2C_LAST => BusKind::I2c,
-        BUS_UART_BASE..=BUS_UART_LAST => BusKind::Uart,
-        BUS_CAN_BASE..=BUS_CAN_LAST => BusKind::Can,
-        BUS_LOCAL => BusKind::Local,
-        BUS_BROADCAST_ALL => BusKind::BroadcastAll,
-        _ => BusKind::Invalid,
-    }
-}
-
-/// Obtain the response opcode for a request opcode (set the MSB).
-pub const fn response_opcode(opcode: u8) -> u8 {
-    opcode | RESPONSE_FLAG
-}
-
-/// Decoded passthrough frame borrowed from the input buffer.
-///
-/// Both request and response frames share this layout. Use [`Frame::register`]
-/// for request frames and [`Frame::status`] / [`Frame::flags`] for responses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Frame<'a> {
-    /// Protocol version byte.
-    pub version: u8,
-    /// Request or response opcode.
-    pub opcode: u8,
-    /// Partitioned bus ID.
-    pub bus: u8,
-    /// Target node address on that bus.
-    pub node: u8,
-    /// Request: register pointer high byte; response: [`StatusCode`].
-    pub hi: u8,
-    /// Request: register pointer low byte; response: sub-status flags.
-    pub lo: u8,
-    /// Frame payload (little-endian register value or opcode-specific data).
-    pub payload: &'a [u8],
-}
-
-impl<'a> Frame<'a> {
-    /// Build a request frame with a 16-bit register pointer.
-    pub const fn request(
-        opcode: u8,
-        bus: u8,
-        node: u8,
-        reg: u16,
-        payload: &'a [u8],
-    ) -> Self {
-        Self {
-            version: PROTOCOL_VERSION,
-            opcode,
-            bus,
-            node,
-            hi: (reg >> 8) as u8,
-            lo: reg as u8,
-            payload,
-        }
-    }
-
-    /// Build a response frame carrying a typed status code.
-    pub const fn response(
-        request_opcode: u8,
-        bus: u8,
-        node: u8,
-        status: StatusCode,
-        flags: u8,
-        payload: &'a [u8],
-    ) -> Self {
-        Self {
-            version: PROTOCOL_VERSION,
-            opcode: response_opcode(request_opcode),
-            bus,
-            node,
-            hi: status.as_byte(),
-            lo: flags,
-            payload,
-        }
-    }
-
-    /// Big-endian register pointer of a request frame.
-    pub const fn register(&self) -> u16 {
-        ((self.hi as u16) << 8) | self.lo as u16
-    }
-
-    /// Typed status carried in `hi` of a response frame.
-    pub const fn status(&self) -> StatusCode {
-        StatusCode::from_byte(self.hi)
-    }
-
-    /// Sub-status / reserved flags carried in `lo` of a response frame.
-    pub const fn flags(&self) -> u8 {
-        self.lo
-    }
-}
-
-/// Errors produced by the frame codec.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameError {
-    /// Fewer than [`PT_OVERHEAD`] bytes were supplied.
-    ShortFrame,
-    /// Sync byte was not [`PT_SYNC`].
-    InvalidSync,
-    /// Unsupported version byte.
-    UnsupportedVersion(u8),
-    /// Payload exceeds [`PT_MAX_PAYLOAD`].
-    PayloadTooLarge,
-    /// Declared length does not match the supplied byte count.
-    LengthMismatch,
-    /// Opcode-specific payload has an invalid length.
-    InvalidLength,
-    /// CRC-16/CCITT-FALSE did not match.
-    InvalidCrc,
-    /// The caller's output buffer is too small.
-    BufferTooSmall,
-}
-
-impl FrameError {
-    /// Map a codec error to the closest wire status code.
-    pub const fn status(self) -> StatusCode {
-        match self {
-            Self::ShortFrame
-            | Self::LengthMismatch
-            | Self::InvalidLength
-            | Self::BufferTooSmall => StatusCode::InvalidLength,
-            Self::InvalidSync | Self::InvalidCrc => StatusCode::InvalidCrc,
-            Self::UnsupportedVersion(_) => StatusCode::UnsupportedVersion,
-            Self::PayloadTooLarge => StatusCode::InvalidLength,
-        }
-    }
-}
-
-impl core::fmt::Display for FrameError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::ShortFrame => f.write_str("short frame"),
-            Self::InvalidSync => f.write_str("invalid sync byte"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported version: {v}"),
-            Self::PayloadTooLarge => f.write_str("payload exceeds MTU"),
-            Self::LengthMismatch => f.write_str("length mismatch"),
-            Self::InvalidLength => f.write_str("invalid payload length"),
-            Self::InvalidCrc => f.write_str("CRC mismatch"),
-            Self::BufferTooSmall => f.write_str("buffer too small"),
-        }
-    }
-}
-
-/// CRC-16/CCITT-FALSE (poly `0x1021`, init `0xFFFF`).
-///
-/// Upstream: `barefoc-master/src/sync.rs` (`calc_dxl2_crc`) — the same
-/// bitwise accumulator with a different polynomial and initial value.
-pub fn crc16_ccitt(bytes: &[u8]) -> u16 {
-    let mut crc = 0xFFFFu16;
-    for &byte in bytes {
-        crc ^= (byte as u16) << 8;
-        for _ in 0..8 {
-            if (crc & 0x8000) != 0 {
-                crc = (crc << 1) ^ 0x1021;
-            } else {
-                crc <<= 1;
-            }
-        }
-    }
-    crc
-}
-
-/// Serialize a frame into `out`, returning the number of bytes written.
-pub fn encode_frame(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, FrameError> {
-    let len = frame.payload.len();
-    if len > PT_MAX_PAYLOAD {
-        return Err(FrameError::PayloadTooLarge);
-    }
-    let total = PT_OVERHEAD + len;
-    if out.len() < total {
-        return Err(FrameError::BufferTooSmall);
-    }
-    out[0] = PT_SYNC;
-    out[1] = PROTOCOL_VERSION;
-    out[2] = frame.opcode;
-    out[3] = frame.bus;
-    out[4] = frame.node;
-    out[5] = frame.hi;
-    out[6] = frame.lo;
-    out[7] = len as u8;
-    out[PT_HEADER_LEN..PT_HEADER_LEN + len].copy_from_slice(frame.payload);
-    let crc = crc16_ccitt(&out[..PT_HEADER_LEN + len]);
-    out[PT_HEADER_LEN + len..total].copy_from_slice(&crc.to_le_bytes());
-    Ok(total)
-}
-
-/// Decode and validate one complete frame from `bytes`.
-pub fn decode_frame(bytes: &[u8]) -> Result<Frame<'_>, FrameError> {
-    if bytes.len() < PT_OVERHEAD {
-        return Err(FrameError::ShortFrame);
-    }
-    if bytes[0] != PT_SYNC {
-        return Err(FrameError::InvalidSync);
-    }
-    if bytes[1] != PROTOCOL_VERSION {
-        return Err(FrameError::UnsupportedVersion(bytes[1]));
-    }
-    let len = bytes[7] as usize;
-    if len > PT_MAX_PAYLOAD {
-        return Err(FrameError::PayloadTooLarge);
-    }
-    let total = PT_OVERHEAD + len;
-    if bytes.len() < total {
-        return Err(FrameError::ShortFrame);
-    }
-    if bytes.len() != total {
-        return Err(FrameError::LengthMismatch);
-    }
-    let expected = u16::from_le_bytes([bytes[PT_HEADER_LEN + len], bytes[PT_HEADER_LEN + len + 1]]);
-    if crc16_ccitt(&bytes[..PT_HEADER_LEN + len]) != expected {
-        return Err(FrameError::InvalidCrc);
-    }
-    Ok(Frame {
-        version: bytes[1],
-        opcode: bytes[2],
-        bus: bytes[3],
-        node: bytes[4],
-        hi: bytes[5],
-        lo: bytes[6],
-        payload: &bytes[PT_HEADER_LEN..PT_HEADER_LEN + len],
-    })
-}
-
-/// Capability response payload of [`OP_GET_INFO`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeviceInfo {
-    /// Protocol version implemented by the device.
-    pub protocol_version: u8,
-    /// Bitmask of routed buses ([`BUS_CAP_I2C`], [`BUS_CAP_UART`], ...).
-    pub supported_buses: u32,
-    /// Maximum payload in one frame (normally [`PT_MAX_PAYLOAD`]).
-    pub max_payload: u16,
-    /// Flight-controller firmware version (application-defined).
-    pub firmware_version: u32,
-}
-
-impl DeviceInfo {
-    /// Encode this structure into `DEVICE_INFO_LEN` bytes.
-    pub fn encode(&self, out: &mut [u8]) -> Result<usize, FrameError> {
-        if out.len() < DEVICE_INFO_LEN {
-            return Err(FrameError::BufferTooSmall);
-        }
-        out[0] = self.protocol_version;
-        out[1..5].copy_from_slice(&self.supported_buses.to_le_bytes());
-        out[5..7].copy_from_slice(&self.max_payload.to_le_bytes());
-        out[7..11].copy_from_slice(&self.firmware_version.to_le_bytes());
-        Ok(DEVICE_INFO_LEN)
-    }
-
-    /// Decode a `GET_INFO` response payload.
-    pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
-        if bytes.len() < DEVICE_INFO_LEN {
-            return Err(FrameError::ShortFrame);
-        }
-        let mut word = [0u8; 4];
-        word.copy_from_slice(&bytes[1..5]);
-        let supported_buses = u32::from_le_bytes(word);
-        let max_payload = u16::from_le_bytes([bytes[5], bytes[6]]);
-        word.copy_from_slice(&bytes[7..11]);
-        Ok(Self {
-            protocol_version: bytes[0],
-            supported_buses,
-            max_payload,
-            firmware_version: u32::from_le_bytes(word),
-        })
-    }
-}
-
-/// Bitmask of 128 responding 7-bit I2C addresses (16 bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScanMask {
-    /// Raw bitmask; bit `n` represents I2C address `n`.
-    pub bytes: [u8; SCAN_MASK_LEN],
-}
-
-impl ScanMask {
-    /// Empty scan mask.
-    pub const fn new() -> Self {
-        Self {
-            bytes: [0u8; SCAN_MASK_LEN],
-        }
-    }
-
-    /// Build a mask from a list of 7-bit addresses.
-    pub fn from_addresses(addresses: &[u8]) -> Self {
-        let mut mask = Self::new();
-        for &address in addresses {
-            mask.set(address);
-        }
-        mask
-    }
-
-    /// Mark `address` as responding.
-    pub fn set(&mut self, address: u8) {
-        if address < 128 {
-            self.bytes[(address / 8) as usize] |= 1 << (address % 8);
-        }
-    }
-
-    /// True when `address` responded.
-    pub fn contains(&self, address: u8) -> bool {
-        address < 128 && (self.bytes[(address / 8) as usize] & (1 << (address % 8))) != 0
-    }
-
-    /// Decode a scan payload; returns [`FrameError::InvalidLength`] for a
-    /// payload other than [`SCAN_MASK_LEN`] bytes.
-    pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
-        if bytes.len() != SCAN_MASK_LEN {
-            return Err(FrameError::InvalidLength);
-        }
-        let mut mask = Self::new();
-        mask.bytes.copy_from_slice(bytes);
-        Ok(mask)
-    }
-}
-
-impl Default for ScanMask {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+use crate::transport::{Transport, TransportError};
 
 /// Map a device status code into the host [`TransportError`] space.
 ///
@@ -650,7 +135,7 @@ impl<IO> PassthroughTransport<IO> {
 
 impl<IO> PassthroughTransport<IO>
 where
-    IO: IoRead + IoWrite + IoErrorType,
+    IO: embedded_io::ErrorType + embedded_io::Read + embedded_io::Write,
 {
     /// Exchange one request frame for a response frame.
     ///
@@ -666,15 +151,15 @@ where
         response: Option<&mut [u8]>,
     ) -> Result<(StatusCode, u8), TransportError<IO::Error>> {
         let mut tx = [0u8; MAX_FRAME_LEN];
-        let len = encode_frame(
-            &Frame::request(opcode, bus, node, reg, payload),
-            &mut tx,
-        )
-        .map_err(|e| TransportError::Protocol(match e {
-            FrameError::PayloadTooLarge => "passthrough payload exceeds MTU",
-            FrameError::BufferTooSmall => "passthrough frame buffer too small",
-            _ => "passthrough frame encoding error",
-        }))?;
+        let len = encode_frame(&Frame::request(opcode, bus, node, reg, payload), &mut tx).map_err(
+            |e| {
+                TransportError::Protocol(match e {
+                    FrameError::PayloadTooLarge => "passthrough payload exceeds MTU",
+                    FrameError::BufferTooSmall => "passthrough frame buffer too small",
+                    _ => "passthrough frame encoding error",
+                })
+            },
+        )?;
         self.io
             .write_all(&tx[..len])
             .map_err(TransportError::Bus)?;
@@ -804,11 +289,12 @@ where
         ScanMask::decode(&payload)
             .map_err(|_| TransportError::Protocol("passthrough SCAN_BUS payload length"))
     }
+
 }
 
 impl<IO> Transport for PassthroughTransport<IO>
 where
-    IO: IoRead + IoWrite + IoErrorType,
+    IO: embedded_io::ErrorType + embedded_io::Read + embedded_io::Write,
 {
     // A single stream supplies both directions, so one error type covers both.
     type Error = IO::Error;
@@ -939,6 +425,37 @@ mod tests {
         assert_eq!(bus_kind(BUS_LOCAL), BusKind::Local);
         assert_eq!(bus_kind(BUS_BROADCAST_ALL), BusKind::BroadcastAll);
         assert_eq!(bus_kind(0x7F), BusKind::Invalid);
+    }
+
+    #[test]
+    fn v1_1_raw_frames_round_trip() {
+        let write = Frame::raw_write(BUS_I2C_BASE, 0x20, &[0x01]);
+        assert_eq!(write.opcode, OP_RAW_WRITE);
+        assert_eq!(write.payload, &[0x01]);
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        let len = encode_frame(&write, &mut buf).unwrap();
+        assert_eq!(decode_frame(&buf[..len]).unwrap(), write);
+
+        let read = Frame::raw_read(BUS_I2C_BASE, 0x20, 16);
+        assert_eq!(read.opcode, OP_RAW_READ);
+        assert_eq!(read.read_len(), 16);
+        assert!(read.payload.is_empty());
+        let len = encode_frame(&read, &mut buf).unwrap();
+        let decoded = decode_frame(&buf[..len]).unwrap();
+        assert_eq!(decoded.read_len(), 16);
+        assert_eq!(decoded.opcode, OP_RAW_READ);
+        assert_eq!(decoded.payload, &[] as &[u8]);
+    }
+
+    #[test]
+    fn session_expired_maps_to_protocol_error() {
+        assert_eq!(StatusCode::SessionExpired.as_byte(), 0x0C);
+        assert_eq!(StatusCode::from_byte(0x0C), StatusCode::SessionExpired);
+        let err = map_status::<TestIoError>(StatusCode::SessionExpired).unwrap_err();
+        assert_eq!(
+            err,
+            TransportError::Protocol(StatusCode::SessionExpired.description())
+        );
     }
 
     #[test]
@@ -1096,11 +613,11 @@ mod tests {
         }
     }
 
-    impl IoErrorType for LoopbackIo {
+    impl embedded_io::ErrorType for LoopbackIo {
         type Error = TestIoError;
     }
 
-    impl IoWrite for LoopbackIo {
+    impl embedded_io::Write for LoopbackIo {
         fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
             let n = buf.len().min(self.tx.len() - self.tx_len);
             self.tx[self.tx_len..self.tx_len + n].copy_from_slice(&buf[..n]);
@@ -1114,7 +631,7 @@ mod tests {
         }
     }
 
-    impl IoRead for LoopbackIo {
+    impl embedded_io::Read for LoopbackIo {
         fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
             let remaining = self.rx_len - self.rx_pos;
             let n = buf.len().min(remaining);
