@@ -94,6 +94,11 @@ impl<T> ControlTableClient<T> {
         self.node
     }
 
+    /// Rebind this client to a different node address on the same transport.
+    pub fn set_node(&mut self, node: u8) {
+        self.node = node;
+    }
+
     /// Borrow the transport.
     pub fn transport(&self) -> &T {
         &self.transport
