@@ -18,6 +18,28 @@ use crate::registers::{
 };
 use crate::transport::{Transport, TransportError};
 
+/// Conversion factor from radians to degrees (`180 / π`).
+pub const _RAD_TO_DEG: f32 = 180.0 / core::f32::consts::PI;
+
+/// Conversion factor from degrees to radians (`π / 180`).
+pub const _DEG_TO_RAD: f32 = core::f32::consts::PI / 180.0;
+
+/// Convert an angle (or angular rate) from radians to degrees.
+///
+/// The wire protocol and control table remain strictly in **radians**.
+#[inline]
+pub fn rad_to_deg(rad: f32) -> f32 {
+    rad * _RAD_TO_DEG
+}
+
+/// Convert an angle (or angular rate) from degrees to radians.
+///
+/// The wire protocol and control table remain strictly in **radians**.
+#[inline]
+pub fn deg_to_rad(deg: f32) -> f32 {
+    deg * _DEG_TO_RAD
+}
+
 /// Proxy for a 4-axis multi-topology FishyServo node.
 ///
 /// Upstream: `bareFOC/src/control_table.rs`, `bareFOC/src/kinematics/assembly.rs`.
@@ -158,6 +180,34 @@ impl<T: Transport> FishyServoNode<T> {
     pub fn save_config(&mut self) -> Result<(), ClientError<T::Error>> {
         self.client.write_u8(REG_SAVE_CONFIG_CMD, CMD_SAVE_CONFIG)
     }
+
+    /// Command a joint angle in degrees (converted to radians on the wire).
+    pub fn set_joint_target_deg(
+        &mut self,
+        joint_index: u8,
+        target_deg: f32,
+    ) -> Result<(), ClientError<T::Error>> {
+        self.set_joint_target(joint_index, deg_to_rad(target_deg))
+    }
+
+    /// Read the measured joint/shaft position in degrees (converted from radians on the wire).
+    pub fn present_position_deg(&mut self) -> Result<f32, ClientError<T::Error>> {
+        self.present_position().map(rad_to_deg)
+    }
+
+    /// Read the measured joint/shaft velocity in deg/s (converted from rad/s on the wire).
+    pub fn present_velocity_deg_per_s(&mut self) -> Result<f32, ClientError<T::Error>> {
+        self.present_velocity().map(rad_to_deg)
+    }
+
+    /// Configure software position travel limits in degrees (converted to radians on the wire).
+    pub fn set_position_limits_deg(
+        &mut self,
+        min_deg: f32,
+        max_deg: f32,
+    ) -> Result<(), ClientError<T::Error>> {
+        self.set_position_limits(deg_to_rad(min_deg), deg_to_rad(max_deg))
+    }
 }
 
 /// Proxy for a single-axis BLDC FOC node.
@@ -281,6 +331,40 @@ impl<T: Transport> BldcFocNode<T> {
         self.client.write_f32(REG_MIN_POSITION_LIMIT, min_rad)?;
         self.client.write_f32(REG_MAX_POSITION_LIMIT, max_rad)
     }
+
+    /// Command shaft velocity in deg/s (converted to rad/s on the wire).
+    pub fn set_velocity_deg_per_s(&mut self, deg_per_s: f32) -> Result<(), ClientError<T::Error>> {
+        self.set_velocity(deg_to_rad(deg_per_s))
+    }
+
+    /// Command shaft angle in degrees (converted to radians on the wire).
+    pub fn set_angle_deg(&mut self, angle_deg: f32) -> Result<(), ClientError<T::Error>> {
+        self.set_angle(deg_to_rad(angle_deg))
+    }
+
+    /// Alias of [`Self::set_angle_deg`] for position-control callers.
+    pub fn set_position_deg(&mut self, position_deg: f32) -> Result<(), ClientError<T::Error>> {
+        self.set_angle_deg(position_deg)
+    }
+
+    /// Read the measured shaft position in degrees (converted from radians on the wire).
+    pub fn present_position_deg(&mut self) -> Result<f32, ClientError<T::Error>> {
+        self.present_position().map(rad_to_deg)
+    }
+
+    /// Read the measured shaft velocity in deg/s (converted from rad/s on the wire).
+    pub fn present_velocity_deg_per_s(&mut self) -> Result<f32, ClientError<T::Error>> {
+        self.present_velocity().map(rad_to_deg)
+    }
+
+    /// Configure software position travel limits in degrees (converted to radians on the wire).
+    pub fn set_position_limits_deg(
+        &mut self,
+        min_deg: f32,
+        max_deg: f32,
+    ) -> Result<(), ClientError<T::Error>> {
+        self.set_position_limits(deg_to_rad(min_deg), deg_to_rad(max_deg))
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +442,31 @@ mod tests {
             node.set_velocity(1.0).unwrap();
             node.set_angle(-1.0).unwrap();
             node.set_torque(0.5).unwrap();
+        }
+        bus.done();
+    }
+
+    #[test]
+    fn deg_helpers_round_trip_and_send_radians() {
+        for &deg in &[0.0_f32, 90.0, 180.0, -90.0, 360.0] {
+            let rad = deg_to_rad(deg);
+            assert!((rad_to_deg(rad) - deg).abs() < 1e-4);
+        }
+
+        let half_pi = core::f32::consts::FRAC_PI_2.to_le_bytes();
+        let neg_half_pi = (-core::f32::consts::FRAC_PI_2).to_le_bytes();
+        let expectations = [
+            // BldcFocNode::set_angle_deg(90.0) -> writes FRAC_PI_2 radians at 0x130.
+            I2cTx::write(NODE, std::vec![0x01, 0x30, half_pi[0], half_pi[1], half_pi[2], half_pi[3]]),
+            // BldcFocNode::present_position_deg() <- reads -FRAC_PI_2 radians at 0x144 -> -90.0 deg.
+            I2cTx::write_read(NODE, std::vec![0x01, 0x44], std::vec![neg_half_pi[0], neg_half_pi[1], neg_half_pi[2], neg_half_pi[3]]),
+        ];
+        let mut bus = I2cMock::new(&expectations);
+        {
+            let mut node = BldcFocNode::new(NODE, I2cTransport::<_, 18>::new(&mut bus));
+            node.set_angle_deg(90.0).unwrap();
+            let pos_deg = node.present_position_deg().unwrap();
+            assert!((pos_deg + 90.0).abs() < 1e-4);
         }
         bus.done();
     }

@@ -46,7 +46,7 @@ pub use multibus::{
     reg_offset, RegisterId, SimpleFocClient, REG_CALIB_CMD, REG_COUPLING_MASK_OFFSET,
     REG_MOTOR_SELECT, REG_SAVE_CONFIG,
 };
-pub use proxies::{BldcFocNode, FishyServoNode};
+pub use proxies::{deg_to_rad, rad_to_deg, BldcFocNode, FishyServoNode, _DEG_TO_RAD, _RAD_TO_DEG};
 pub use registers::{
     burst_block_motor, error_flags, BurstBlock, BURST_BLOCK_COMMAND, BURST_BLOCK_LIMITS_GAINS,
     BURST_BLOCK_MOTOR_BANK, BURST_BLOCK_SENSOR_BUS, BURST_BLOCK_SYSTEM, BURST_BLOCK_TELEMETRY,
